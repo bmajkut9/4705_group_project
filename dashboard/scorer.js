@@ -1,5 +1,5 @@
 // Scores one loan with an exported XGBoost model and explains the score with exact
-// TreeSHAP (Lundberg et al. 2020, Algorithm 2). Pure functions; app.js draws the page
+// TreeSHAP (Lundberg et al. 2020, Algorithm 2). Pure functions; product.js draws the page
 // and tests/test_scorer_parity.py checks them against xgboost under node.
 const Scorer = (() => {
   const yesNo = v => (v === 'Y' ? 1 : v === 'N' ? 0 : null);
@@ -203,7 +203,7 @@ const Scorer = (() => {
 
   const score = (model, x) => sigmoid(margin(model, x));
 
-  return { features, encode, explain, score, similarRate, policy, percentile };
+  return { features, encode, explain, score, similarRate, policy, percentile, logit, sigmoid };
 })();
 
 if (typeof module !== 'undefined') module.exports = Scorer;

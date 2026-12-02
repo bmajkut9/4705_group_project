@@ -117,10 +117,10 @@ def main():
     OUT.write_text(json.dumps({"meta": meta, "models": models, "examples": raw_rows(examples)},
                               separators=(",", ":")))
     FIXTURE.parent.mkdir(exist_ok=True)
-    features = parity[classic.FEATURES].astype(object)
+    parity_features = parity[classic.FEATURES].astype(object)
     FIXTURE.write_text(json.dumps({
         "raw": raw_rows(parity),
-        "features": features.where(features.notna(), None).to_dict("records"),
+        "features": parity_features.where(parity_features.notna(), None).to_dict("records"),
         "expected": expected}))
     print(f"wrote {OUT} ({OUT.stat().st_size / 1e6:.1f} MB) and {FIXTURE}")
 

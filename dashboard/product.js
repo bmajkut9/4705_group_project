@@ -69,8 +69,6 @@ const WHATIF = {
 
 const $ = id => document.getElementById(id);
 const form = $('loan');
-const fieldIds = ['GrAppv', 'SBA_Appv', 'RevLineCr', 'LowDoc', 'State', 'NAICS', 'NoEmp', 'CreateJob', 'RetainedJob',
-  'NewExist', 'UrbanRural', 'FranchiseCode', 'Bank', 'BankState'];
 const option = (value, text) => new Option(text, value);
 // Lenders can sit where no FY2001-04 borrower did (PR, GU, VI), so their list is wider.
 const lenderStates = [...new Set([...META.categories.State, ...Object.values(META.banks).map(b => b[2]).filter(Boolean)])].sort();
@@ -222,8 +220,7 @@ function renderCard() {
   $('other-model').textContent = notes.join(' ');
 }
 
-const logit = p => Math.log(p / (1 - p));
-const sigmoid = m => 1 / (1 + Math.exp(-m));
+const { logit, sigmoid } = Scorer;
 
 function waterfall(host) {
   host.textContent = '';
