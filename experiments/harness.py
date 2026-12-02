@@ -38,13 +38,12 @@ def target_encode(key_tr, y_tr, others, shrink=SHRINK, seed=SEED):
     """Shrunk default rate per key from TRAIN only.
     Train rows get out-of-fold values; `others` (val/test keys) use all of train.
     Returns (train_rate, [other_rates], train_logn, [other_logn])."""
-    prior = y_tr.mean()
-
     def stats(k, y):
         g = pd.DataFrame({"k": k.values, "y": y.values}).groupby("k")["y"]
-        return g.agg(n="size", d="sum")
+        return g.agg(n="size", d="sum"), y.mean()
 
-    def apply(g, k):
+    def apply(fitted, k):
+        g, prior = fitted
         n = k.map(g["n"])
         d = k.map(g["d"])
         return ((d + shrink * prior) / (n + shrink)).values, np.log1p(n.fillna(0)).values
@@ -61,7 +60,7 @@ def target_encode(key_tr, y_tr, others, shrink=SHRINK, seed=SEED):
 
 def load_data(feature_set):
     """feature_set: base | naics4 (+ target-encoded 4-digit NAICS) |
-    no_bank (drop the two bank features)."""
+    no_bank (drop the two bank features) | no_sba_share (drop sba_share)."""
     parts = [pd.read_csv(DATA / f"{n}.csv", dtype={c: str for c in icl.CATEGORICAL})
              for n in ["train", "val", "test"]]
     train, val, test = parts
@@ -82,6 +81,8 @@ def load_data(feature_set):
         features += ["naics4_rate", "naics4_logn"]
     elif feature_set == "no_bank":
         features = [f for f in features if f not in ("log_bank_loans", "bank_default_rate")]
+    elif feature_set == "no_sba_share":
+        features.remove("sba_share")
 
     cats = {c: sorted(train[c].dropna().unique()) for c in icl.CATEGORICAL}
     for d in parts:  # same category list everywhere; unseen -> blank
@@ -186,7 +187,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--name", required=True)
     ap.add_argument("--model", default="tabpfn", choices=["tabpfn", "tabicl"])
-    ap.add_argument("--features", default="base", choices=["base", "naics4", "no_bank"])
+    ap.add_argument("--features", default="base", choices=["base", "naics4", "no_bank", "no_sba_share"])
     ap.add_argument("--ctx-size", type=int, default=10_000)
     ap.add_argument("--draws", type=int, default=3)
     ap.add_argument("--eval-n", type=int, default=5_000)

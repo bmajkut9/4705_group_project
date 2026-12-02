@@ -1,0 +1,793 @@
+\documentclass[11pt]{article}
+
+% ---------------------------------------------------------------- packages
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{makecell}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{graphicx}
+\usepackage{caption}
+\usepackage[hidelinks]{hyperref}
+
+\setlist{itemsep=2pt,topsep=3pt}
+\renewcommand{\topfraction}{0.9}
+\renewcommand{\textfraction}{0.07}
+\renewcommand{\floatpagefraction}{0.8}
+\captionsetup{font=small,labelfont=bf}
+\graphicspath{{figures/}}
+
+% Red, bracketed text marks information the team still has to fill in.
+\newcommand{\fillin}[1]{\textcolor{red}{[\textit{#1}]}}
+
+% Every measured number in the text is \V{key}. report/make_figures.py writes
+% the keys to tables/numbers.tex from analysis/*.csv; an unknown key stops the build.
+\makeatletter
+\newcommand{\setnumber}[2]{\@namedef{num@#1}{#2}}
+\newcommand{\V}[1]{\@ifundefined{num@#1}{\errmessage{Unknown number key #1}}{\@nameuse{num@#1}}}
+\makeatother
+\input{tables/numbers}
+
+\title{\vspace{-1.5em}Predicting SBA Loan Defaults Under Distribution Shift:\\
+Gradient Boosting vs.\ Tabular In-Context Learning\\[4pt]
+\large CSE 4705 Artificial Intelligence, Final Report}
+\author{Ben Majkut \and Manthan Acharya \and Manny Castillo \and Shiyu Chen}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+% ================================================================ ABSTRACT
+\begin{abstract}
+\noindent
+We predict whether a U.S.\ Small Business Administration (SBA) guaranteed loan
+will be charged off, using only information available when the loan is
+approved. Models learn from \V{split.train.loans} loans approved in fiscal years
+2001--2004, are tuned on FY2005, and are tested on \V{split.test.loans} loans
+from FY2006--2010, whose default rate (\V{split.test.rate}) is more than twice
+the training rate (\V{split.train.rate}). On the full test set, XGBoost reaches
+ROC-AUC \V{c_xgboost.test.all.auc}, logistic regression \V{c_logistic.test.all.auc},
+and LightGBM and a random forest fall between them. TabPFN reaches \V{60_tabpfn_full.test.all.auc} and TabICL \V{61_tabicl_full.test.all.auc}.
+Every model trained on the real labels predicts a mean default probability
+between \V{range.meanpred.min} and \V{range.meanpred.max}, where
+\V{split.test.rate} of loans default. The averages hide a split by year: in FY2010
+XGBoost scores \V{c_xgboost.test.FY2010.auc} while logistic regression scores
+\V{c_logistic.test.FY2010.auc}. We trace that collapse to one feature, the
+guaranteed share \texttt{sba\_share}. Through FY2008 no loan with a 100\%
+guarantee defaulted, and XGBoost learned that rule. In FY2009--10,
+\V{pop.FY2009-10.1.00.rate} of such loans defaulted. The change follows two 2009
+Recovery Act programs: 100\%-guaranteed recovery loans capped at \$35,000, and
+a temporary 90\% maximum guarantee. Removing the feature's SHAP
+contribution lifts XGBoost's FY2010 AUC to \V{abl.xgb.sbashare.2010.auc}, and a
+refit without the feature scores \V{abl.refit.nothing.2010.auc}. TabPFN learned
+the same rule less sharply. Without the feature it scores
+\V{62_tabpfn_full_no_sba_share.test.FY2009.auc} in FY2009 and
+\V{62_tabpfn_full_no_sba_share.test.FY2010.auc} in FY2010, the highest of any run. Recalibration
+with the true test default rate cuts expected calibration error from
+\V{cal.c_xgboost.none.ece} to \V{cal.c_xgboost.priorshiftoracle.ece}, but the
+standard EM estimate of that rate is \V{cal.c_xgboost.priorshiftem.prior}, which
+shows the shift is not a pure change in the default rate.
+\end{abstract}
+
+% ================================================================ INTRO
+\section{Introduction}
+
+The SBA guarantees part of each loan a partner bank makes to a small business.
+If the borrower defaults, the government covers the guaranteed share, so both
+the bank and the SBA want an estimate of default risk at approval time. We frame
+this as binary classification. Given the attributes of a loan known on its
+approval date, we predict whether it will be charged off (\texttt{default}\,=\,1)
+or paid in full (\texttt{default}\,=\,0).
+
+We compare classical supervised models with two pretrained tabular foundation
+models that predict by in-context learning (ICL), TabPFN~\cite{tabpfn,tabpfn1}
+and TabICL~\cite{tabicl}. An ICL model does not train on the target data. It
+receives a sample of labeled rows (the \emph{context}) together with the rows to
+predict, and it outputs a probability in one forward pass. We ask two questions:
+\begin{enumerate}[label=\textbf{RQ\arabic*}]
+  \item How do in-context learners compare with XGBoost and logistic regression
+        when the test period is a different economic regime (the 2008 crisis)
+        from the training period?
+  \item Because an ICL model sees only a sample of the training data, how much do
+        its predictions depend on which context is drawn (size, class balance,
+        time window, row order), and how large is that sampling noise?
+\end{enumerate}
+
+At the midterm, all models tied near test AUC 0.69, and on a 5,000-loan sample
+XGBoost fell to near chance in FY2010 while TabPFN did not. The professor asked
+for figures that explain the gap and for more baselines and ablations. This
+report adds four classic baselines, five ablations, a paired bootstrap on every
+comparison, four calibration methods, and a SHAP analysis that finds the cause of
+the FY2009--10 gap.
+
+% ================================================================ DATA
+\section{Data and leakage}
+
+We use the \emph{SBA National} dataset of Li, Mickel and Taylor~\cite{li2018},
+distributed on Kaggle~\cite{kaggle}. It holds 899,164 SBA 7(a) loans approved
+from 1962 to 2014. The label comes from \texttt{MIS\_Status}: \texttt{CHGOFF}
+maps to 1 and \texttt{P I F} maps to 0. We keep FY2001--2010. Before FY2001 the
+industry and urban fields are mostly blank, and after FY2010 the archive holds
+too few resolved loans (Section~\ref{sec:censor}).
+
+\paragraph{Leakage.} We drop columns recorded after approval (charge-off date
+and amount, balance, disbursement date and amount) and the borrower name. A
+single-column XGBoost test showed that the loan \texttt{Term} alone reaches
+ROC-AUC 0.942 on a time split, while no other column exceeds 0.65. Default rate
+by term is also non-monotonic. We read this as the recorded term being changed
+by the outcome, so we exclude it. Published results that keep \texttt{Term} are
+not comparable to ours.
+
+\paragraph{Features.} The 16 features are log loan amount, log employees, log
+jobs created and retained, the guaranteed share \texttt{sba\_share} $=$
+SBA\_Appv\,/\,GrAppv, six binary flags (new business, urban, franchise,
+revolving line, LowDoc program, borrower and bank in the same state), three
+categoricals (loan-size bucket, 2-digit NAICS sector, state), and two
+target-encoded bank features. The bank features are \texttt{log\_bank\_loans}
+and a shrunk bank default rate
+\begin{equation}
+  \hat r_b = \frac{d_b + m\,\bar r}{n_b + m}, \qquad m = 50,
+\end{equation}
+where $n_b$ and $d_b$ are the bank's training loans and defaults and $\bar r$ is
+the training default rate~\cite{targetenc}. Training rows get 5-fold
+out-of-fold values, and banks unseen in training are left blank. Unit tests in
+\texttt{tests/test\_leakage.py} check the out-of-fold encoding, the split
+boundaries, and that no dropped column reaches the features.
+
+\paragraph{Time split.} Table~\ref{tab:split} lists loans and default rate by
+year. The default rate rises from \V{year.2001.all.rate} in FY2001 to
+\V{year.2007.all.rate} in FY2007, then falls to \V{year.2010.all.rate} in
+FY2010. The share of test loans whose bank never appears in training rises from
+\V{year.2006.unseenshare} in FY2006 to \V{year.2010.unseenshare} in FY2010.
+
+\begin{table}[t]
+\centering\small
+\input{tables/split}
+\caption{Time-based split. FY2001--04 is the training set and the ICL context
+pool. FY2005 is used for early stopping, tuning and calibration. ``Bank unseen''
+is the share of loans whose bank features are blank.}
+\label{tab:split}
+\end{table}
+
+% ================================================================ METHODS
+\section{Methods}
+
+\subsection{Models}
+\paragraph{Classic models.} Logistic regression uses median imputation with
+missing indicators, standardization, one-hot categoricals and L2
+regularization~\cite{sklearn}. XGBoost~\cite{xgboost} uses native categorical
+splits, depth 6, learning rate 0.05, row and column subsampling 0.8,
+\texttt{min\_child\_weight} 20, and early stopping on validation PR-AUC, which
+stops at \V{param.c_xgboost.ntrees} trees. LightGBM~\cite{lightgbm} uses the same
+features with 63 leaves and early stopping (\V{param.c_lightgbm.ntrees} trees). The
+random forest~\cite{breiman} has 200 trees, at least 50 loans per leaf, and half
+the features and rows per tree.
+
+\paragraph{In-context learners.} TabPFN~\cite{tabpfn} and TabICL~\cite{tabicl}
+receive a context of 10,000 training loans, drawn by seeded stratified sampling
+so the context keeps the training default rate. We repeat for 3 draws and
+average the predictions. The per-loan standard deviation across draws measures
+context-sampling noise. The midterm runs scored a fixed sample of 5,000
+validation and 5,000 test loans. Runs \texttt{60\_tabpfn\_full} and
+\texttt{61\_tabicl\_full} score every validation and test loan with the same
+settings, and run \texttt{62\_tabpfn\_full\_no\_sba\_share} repeats run 60
+without \texttt{sba\_share}.
+
+\subsection{New baselines and ablations}
+All of these score every validation and test loan.
+\begin{itemize}
+  \item \textbf{Shallow XGBoost.} A grid over depth $\{2,3,4\}$ and
+        \texttt{min\_child\_weight} $\{20,200\}$, picked by validation AUC. It
+        picks depth \V{param.c_xgboost_shallow.maxdepth} and weight
+        \V{param.c_xgboost_shallow.minchildweight}. This tests whether the
+        FY2009--10 drop is overfitting.
+  \item \textbf{Equal data.} XGBoost and logistic regression trained on the same
+        three 10,000-loan stratified contexts the ICL models see, with
+        predictions averaged.
+  \item \textbf{No bank features.} XGBoost without the two bank features.
+  \item \textbf{Bank rate only.} The shrunk bank default rate used directly as
+        the score, with the training rate for unseen banks.
+  \item \textbf{Relabel.} At the midterm we found that \V{param.c_xgboost_relabel.flippedshare}
+        of training defaults were charged off on or after 1~October 2005, so the
+        training labels partly record how pre-crisis loans fared in the crisis.
+        This run relabels those \V{param.c_xgboost_relabel.labelsflipped} loans as
+        non-defaults, recomputes the bank features, and refits XGBoost.
+\end{itemize}
+
+\subsection{Evaluation}
+We report ROC-AUC, PR-AUC, the Brier score~\cite{brier}, the mean predicted
+probability, and expected calibration error (ECE) over 10 equal-count bins. We
+use equal-count bins because most predictions sit below 0.3. We compare every
+run with XGBoost through a paired bootstrap of the AUC difference on the loans
+both runs scored~\cite{bootstrap}, with 1,000 resamples stratified by approval
+year, and report the 95\% percentile interval.
+
+\paragraph{Calibration.} We fit Platt scaling~\cite{platt} and isotonic
+regression on FY2005 predictions. We also apply the prior-shift correction of
+Saerens et al.~\cite{priorshift} to the Platt output. It reweights each
+probability by the ratio of the new to the old default rate. The new rate is
+either estimated by EM from the unlabeled test predictions or set to the true
+test rate (the ``oracle''). The oracle uses test labels, so it is a diagnostic,
+not a usable method.
+
+\paragraph{Explaining the gap.} \texttt{experiments/shift\_analysis.py} refits
+XGBoost and logistic regression exactly as the baselines and computes exact SHAP
+values~\cite{shap}: TreeSHAP~\cite{treeshap} for XGBoost, and
+coefficient times centered input for the logistic model. Both sum to the model's
+margin. For each year we measure the AUC after subtracting one feature's SHAP
+value from the margin, and for XGBoost also after removing every pairwise
+interaction, on 10,000 loans per year. We measure feature shift with the
+population stability index (PSI) against the training years, and the
+univariate AUC of each feature scored with training-period default rates.
+
+% ================================================================ RESULTS
+\section{Results}
+
+\subsection{Overall comparison}
+
+\begin{table}[t]
+\centering\small
+\input{tables/results}
+\caption{All runs. Classic runs and runs 60--62 score all
+\V{split.val.loans} validation and \V{split.test.loans} test loans. The last two
+rows score the midterm's 5,000-loan samples, so their numbers are not directly
+comparable with the rows above.}
+\label{tab:results}
+\end{table}
+
+Table~\ref{tab:results} lists every run. Averaged over FY2006--10, XGBoost
+scores \V{c_xgboost.test.all.auc}, logistic regression
+\V{c_logistic.test.all.auc}, and LightGBM (\V{c_lightgbm.test.all.auc}) and the
+random forest (\V{c_random_forest.test.all.auc}) fall between the two. The
+shallow XGBoost scores
+\V{c_xgboost_shallow.test.all.auc} and XGBoost on three 10k contexts scores
+\V{c_xgboost_ctx10k.test.all.auc}. Both differences from XGBoost,
+\V{boot.c_xgboost_shallow.all.diff} and \V{boot.c_xgboost_ctx10k.all.diff},
+exclude zero but are small. On the full test set TabPFN scores
+\V{60_tabpfn_full.test.all.auc}, with a difference from XGBoost of
+\V{boot.60_tabpfn_full.all.diff} [\V{boot.60_tabpfn_full.all.lo},
+\V{boot.60_tabpfn_full.all.hi}]. That interval resamples test loans and holds the
+three context draws fixed. TabPFN's single draws score
+\V{noise.60_tabpfn_full.draw0.auc}, \V{noise.60_tabpfn_full.draw1.auc} and
+\V{noise.60_tabpfn_full.draw2.auc} against XGBoost's \V{c_xgboost.test.all.auc},
+so the lead holds for this three-draw average and does not show that TabPFN
+reliably beats XGBoost. TabICL scores \V{61_tabicl_full.test.all.auc}.
+Every model loses AUC from validation to test. XGBoost drops from
+\V{c_xgboost.val.all.auc} to \V{c_xgboost.test.all.auc}. Every model trained on
+the real labels predicts a mean default rate between \V{range.meanpred.min} and
+\V{range.meanpred.max}, while the test default rate is \V{split.test.rate}.
+Two runs fall well below the rest.
+\begin{itemize}
+  \item The bank default rate alone scores \V{c_bank_rate_only.test.all.auc},
+        which is \V{boot.c_bank_rate_only.all.diff} from XGBoost.
+  \item The relabeled XGBoost scores \V{c_xgboost_relabel.test.all.auc} and
+        predicts a mean of \V{c_xgboost_relabel.test.all.meanpred}
+        (Section~\ref{sec:ablations}).
+\end{itemize}
+
+\subsection{Performance by year}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{auc_by_year}
+\caption{ROC-AUC by approval year. Every run shown scores every loan. The dotted
+line is TabPFN without \texttt{sba\_share} (run 62). XGBoost holds through FY2008 and then falls to
+\V{c_xgboost.test.FY2010.auc} in FY2010.}
+\label{fig:years}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{bootstrap_vs_xgboost}
+\caption{AUC difference from XGBoost on the same loans, with 95\% paired
+bootstrap intervals. Filled marks score every test loan, and their intervals
+are narrower than the marks in most panels. Hollow marks score the 5,000-loan
+sample. The relabeled run is omitted. It lies \V{boot.c_xgboost_relabel.FY2009.diff}
+to \V{boot.c_xgboost_relabel.FY2007.diff} from XGBoost in FY2006--09.}
+\label{fig:boot}
+\end{figure}
+
+Figure~\ref{fig:years} splits test AUC by approval year, and
+Figure~\ref{fig:boot} shows each run's difference from XGBoost with its
+interval. In FY2006--08 the runs in Figure~\ref{fig:years} stay within
+0.04 AUC of each other. XGBoost scores \V{c_xgboost.test.FY2006.auc} in FY2006
+against logistic regression's \V{c_logistic.test.FY2006.auc}. From FY2009 the
+order reverses. Logistic regression leads by
+\V{boot.c_logistic.FY2009.diff} [\V{boot.c_logistic.FY2009.lo},
+\V{boot.c_logistic.FY2009.hi}] in FY2009 and \V{boot.c_logistic.FY2010.diff}
+[\V{boot.c_logistic.FY2010.lo}, \V{boot.c_logistic.FY2010.hi}] in FY2010.
+
+Every other run scores above XGBoost in FY2010, but by different amounts.
+XGBoost on 10k contexts gains \V{boot.c_xgboost_ctx10k.FY2010.diff} and the
+shallow XGBoost \V{boot.c_xgboost_shallow.FY2010.diff}. LightGBM gains only
+\V{boot.c_lightgbm.FY2010.diff} and scores \V{c_lightgbm.test.FY2010.auc}, so the
+second boosted model trained on all loans shares the failure. On the 5,000-loan sample, TabPFN leads XGBoost
+by \V{boot.00_baseline.FY2009.diff} [\V{boot.00_baseline.FY2009.lo},
+\V{boot.00_baseline.FY2009.hi}] in FY2009 and \V{boot.00_baseline.FY2010.diff}
+[\V{boot.00_baseline.FY2010.lo}, \V{boot.00_baseline.FY2010.hi}] in FY2010, but the sample holds only
+\V{boot.00_baseline.FY2009.n} FY2009 and \V{boot.00_baseline.FY2010.n} FY2010
+loans. On the full test set, TabPFN scores \V{60_tabpfn_full.test.FY2009.auc}
+in FY2009 and \V{60_tabpfn_full.test.FY2010.auc} in FY2010, a lead over XGBoost
+of \V{boot.60_tabpfn_full.FY2010.diff} [\V{boot.60_tabpfn_full.FY2010.lo},
+\V{boot.60_tabpfn_full.FY2010.hi}] in FY2010. TabICL scores
+\V{61_tabicl_full.test.FY2009.auc} and \V{61_tabicl_full.test.FY2010.auc}.
+TabPFN without \texttt{sba\_share} scores
+\V{62_tabpfn_full_no_sba_share.test.FY2009.auc} and
+\V{62_tabpfn_full_no_sba_share.test.FY2010.auc} (Section~\ref{sec:sba}). We
+chose to slice by year after seeing the midterm results, so these slices are
+post-hoc.
+
+\subsection{Explaining the gap: \texttt{sba\_share}}\label{sec:sba}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{sba_share}
+\caption{Left: default rate by guaranteed share. Through FY2008,
+\V{pop.FY2001-08.1.00.loans} loans had a 100\% guarantee and none defaulted.
+Right: XGBoost's mean SHAP value by guarantee level, on training loans and on
+FY2009--10 loans, against the observed log-odds of default at that level minus
+the overall FY2009--10 log-odds. Levels with fewer than 100 loans in either
+period are omitted.}
+\label{fig:sba}
+\end{figure}
+
+\paragraph{The learned rule.} Through FY2008, \V{pop.FY2001-08.1.00.defaults} of
+\V{pop.FY2001-08.1.00.loans} loans with a 100\% guarantee defaulted, and
+\V{dep.xgboost.train.sbashare.1.0.loans} of them were in the training set
+(Figure~\ref{fig:sba}). XGBoost learned a mean SHAP value of
+\V{dep.xgboost.train.sbashare.1.0.shap} log-odds for that level, and
+\V{dep.xgboost.train.sbashare.0.9.shap} for a 90\% guarantee. In FY2009--10 the
+same levels carry real risk. \V{pop.FY2009-10.1.00.loans} loans at 100\% default
+at \V{pop.FY2009-10.1.00.rate}, and \V{pop.FY2009-10.0.90.loans} loans at 90\%
+default at \V{pop.FY2009-10.0.90.rate}. XGBoost still assigns them
+\V{dep.xgboost.testFY09-10.sbashare.1.0.shap} and
+\V{dep.xgboost.testFY09-10.sbashare.0.9.shap}. The logistic model's term is
+linear and small, \V{dep.logistic.train.sbashare.1.0.shap} at 100\%.
+
+\paragraph{Ablation.} Figure~\ref{fig:ablation} shows XGBoost's AUC by year
+after each change. Subtracting \texttt{sba\_share}'s SHAP value from the margin
+lifts FY2009 AUC from \V{abl.xgb.nothing.2009.auc} to
+\V{abl.xgb.sbashare.2009.auc} and FY2010 from \V{abl.xgb.nothing.2010.auc} to
+\V{abl.xgb.sbashare.2010.auc}. In FY2005--08 the same removal changes AUC by
+\V{abl.xgb.sbashare.2005.change} to \V{abl.xgb.sbashare.2008.change}. A refit
+with \texttt{sba\_share} held at its training median scores
+\V{abl.refit.nothing.2009.auc} in FY2009 and \V{abl.refit.nothing.2010.auc} in
+FY2010, near logistic regression's \V{abl.lr.nothing.2009.auc} and
+\V{abl.lr.nothing.2010.auc}, and keeps validation AUC at
+\V{abl.refit.nothing.2005.auc}. For logistic regression the same SHAP removal
+gains only \V{abl.lr.sbashare.2009.change} and \V{abl.lr.sbashare.2010.change}.
+No other single feature's removal raises XGBoost's AUC by more than
+\V{abl.xgb.maxothergain.2009} in FY2009 or \V{abl.xgb.maxothergain.2010} in
+FY2010. Removing \texttt{bank\_default\_rate} lowers FY2010 AUC to
+\V{abl.xgb.bankdefaultrate.2010.auc}.
+
+\paragraph{TabPFN learned the rule too.} Run 62 drops \texttt{sba\_share} from
+TabPFN's features. Its FY2009 AUC rises from \V{60_tabpfn_full.test.FY2009.auc}
+to \V{62_tabpfn_full_no_sba_share.test.FY2009.auc} and its FY2010 AUC from
+\V{60_tabpfn_full.test.FY2010.auc} to
+\V{62_tabpfn_full_no_sba_share.test.FY2010.auc}, while its FY2006--10 AUC moves
+from \V{60_tabpfn_full.test.all.auc} to
+\V{62_tabpfn_full_no_sba_share.test.all.auc}. Without the feature, TabPFN gains
+\V{gain.tabpfn.nosbashare.2009} in FY2009 and \V{gain.tabpfn.nosbashare.2010} in
+FY2010, against \V{gain.xgb.nosbashare.2009} and \V{gain.xgb.nosbashare.2010}
+for the XGBoost refit, so TabPFN fit the guarantee rule less sharply.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.8\linewidth]{sba_share_ablation}
+\caption{XGBoost ROC-AUC by year after removing \texttt{sba\_share}'s SHAP
+contribution, after a refit with \texttt{sba\_share} constant, and after
+removing all pairwise interactions. Logistic regression is the reference.
+Removing \texttt{sba\_share} brings XGBoost close to the logistic model in
+FY2009--10, and removing interactions does not.}
+\label{fig:ablation}
+\end{figure}
+
+\paragraph{Shift measures.} \texttt{sba\_share} has PSI
+\V{psi.sbashare.2009} in FY2009 and \V{psi.sbashare.2010} in FY2010, the
+largest of any feature in those years, against at most \V{psi.sbashare.2007} in
+FY2005--08 (Figure~\ref{fig:psi}). Its mean $|$SHAP$|$ in XGBoost rises from
+\V{shap.xgboost.train.sbashare} on training loans to
+\V{shap.xgboost.FY2010.sbashare} in FY2010. Scored with training-period default
+rates, the feature alone ranks at AUC \V{sfa.sbashare.2004} in FY2004,
+\V{sfa.sbashare.2009} in FY2009 and \V{sfa.sbashare.2010} in FY2010, so its
+relation to default has reversed. PSI alone does not identify the cause:
+\texttt{is\_low\_doc} has PSI \V{psi.islowdoc.2006} or more from FY2006 on, yet
+removing it changes XGBoost's AUC by at most 0.002.
+
+\paragraph{What we ruled out.}
+\begin{itemize}
+  \item \textbf{Interactions.} With every pairwise SHAP interaction removed,
+        XGBoost scores \V{abl.xgb.allinteractions.2009.auc} in FY2009 and
+        \V{abl.xgb.allinteractions.2010.auc} in FY2010 (10,000 loans per year),
+        so the collapse is in the main effects. Interactions do explain part of
+        the validation-to-test drop. Removing them changes AUC by
+        \V{abl.xgb.allinteractions.2005.change} on FY2005 and
+        \V{abl.xgb.allinteractions.2006.change} on FY2006, and by
+        \V{abl.xgb.allinteractions.2008.change} on FY2008.
+  \item \textbf{Unseen banks.} On FY2010 loans from banks seen in training,
+        XGBoost scores \V{year.2010.bankseen.xgbauc} and logistic regression
+        \V{year.2010.bankseen.lrauc}, so unseen banks do not cause the collapse.
+        They are a second weakness. On FY2010 loans from unseen banks, XGBoost
+        scores \V{year.2010.bankunseen.xgbauc} against
+        \V{year.2010.bankunseen.lrauc} for logistic regression, and it predicts
+        \V{year.2010.bankunseen.xgbmean} default where
+        \V{year.2010.bankunseen.rate} occur.
+  \item \textbf{Bank default rate.} The feature weakens but still ranks, with a
+        training-rate AUC of \V{sfa.bankdefaultrate.2004} in FY2004 and
+        \V{sfa.bankdefaultrate.2010} in FY2010.
+\end{itemize}
+
+\paragraph{Cause of the shift.} The guarantee levels changed meaning in 2009
+because SBA policy changed. The 2009 Recovery Act created America's Recovery
+Capital (ARC) loans. SBA guaranteed them at 100\%, capped them at \$35,000, and
+made them to viable small businesses in immediate financial hardship to pay
+existing debt~\cite{arc}. Section 502 of the same act let SBA guarantee up to
+90\% of 7(a) loans, for applications from 16 March 2009 until 17 February 2010
+or until the funds ran out~\cite{recovery502}. The data match both programs.
+Among 100\%-guaranteed loans, \V{pop.FY2001-08.1.00.atmost35k} were \$35,000 or
+less in FY2001--08 and \V{pop.FY2009-10.1.00.atmost35k} in FY2009--10, and
+\V{pop.FY2009-10.1.00.exactly35k} were exactly \$35,000. By calendar quarter,
+that share rises from \V{quarter.2009Q1.1.00.atmost35k} in 2009Q1 to
+\V{quarter.2009Q2.1.00.atmost35k} in 2009Q2 and \V{quarter.2009Q3.1.00.atmost35k}
+in 2009Q3, when 100\% approvals rise from \V{quarter.2009Q2.1.00.loans} to
+\V{quarter.2009Q3.1.00.loans}. Loans at 90\% grow from
+\V{pop.FY2001-08.0.90.loans} in FY2001--08 to \V{pop.FY2009-10.0.90.loans} in
+FY2009--10, and from \V{quarter.2009Q1.0.90.loans} approvals in 2009Q1 to
+\V{quarter.2009Q2.0.90.loans} in 2009Q2. They continue past the notice's end
+date, with \V{quarter.2010Q2.0.90.loans} in 2010Q2, which we have not traced.
+ARC loans went to businesses already in hardship. Through FY2008 none of
+\V{pop.FY2001-08.1.00.loans} loans at 100\% defaulted, while the 90\% level
+defaulted at \V{pop.FY2001-08.0.90.rate}, and we do not know what those earlier
+guarantees covered. Selection may still contribute, because the archive holds
+only resolved loans (Section~\ref{sec:censor}), and we do not separate it from
+the policy change.
+
+\subsection{Ablations}\label{sec:ablations}
+\begin{itemize}
+  \item \textbf{Shallow trees} (depth \V{param.c_xgboost_shallow.maxdepth},
+        \V{param.c_xgboost_shallow.ntrees} trees) gain
+        \V{boot.c_xgboost_shallow.FY2009.diff} in FY2009 and
+        \V{boot.c_xgboost_shallow.FY2010.diff} in FY2010 over XGBoost, but still
+        score \V{c_xgboost_shallow.test.FY2010.auc} in FY2010. Regularization
+        softens the collapse and does not remove it.
+  \item \textbf{Equal data.} XGBoost on three 10k contexts scores
+        \V{c_xgboost_ctx10k.test.FY2009.auc} in FY2009 and
+        \V{c_xgboost_ctx10k.test.FY2010.auc} in FY2010, near logistic regression.
+        It still early-stops on all \V{split.val.loans} FY2005 loans, so only
+        its training set is smaller. We have not measured why that protects it. Its
+        overall AUC, \V{c_xgboost_ctx10k.test.all.auc}, is
+        \V{boot.c_xgboost_ctx10k.all.diff} from full-data XGBoost. Logistic regression on the same contexts loses
+        \V{boot.c_logistic_ctx10k.all.diff} against XGBoost, close to the
+        full-data logistic model.
+  \item \textbf{No bank features} lowers XGBoost's validation AUC from
+        \V{c_xgboost.val.all.auc} to \V{c_xgboost_no_bank.val.all.auc}, the largest
+        validation loss of any feature ablation, and test AUC by
+        \V{boot.c_xgboost_no_bank.all.diff}.
+  \item \textbf{Bank rate only} scores \V{c_bank_rate_only.test.all.auc}. One
+        target-encoded feature carries most of the ranking.
+  \item \textbf{Relabel.} The relabeled run keeps \V{param.c_xgboost_relabel.keptdefaults}
+        training defaults, stops at \V{param.c_xgboost_relabel.ntrees} trees, and
+        scores \V{c_xgboost_relabel.test.all.auc}. Its remaining positives are
+        early charge-offs, and \V{param.c_xgboost_relabel.labelsflipped} eventual
+        defaults become negatives, so this run changes the population as well as
+        the label timing. Late charge-offs carry most of the signal, but the run
+        does not measure how much the timing leak inflates the main results.
+\end{itemize}
+
+\subsection{Calibration}
+
+\begin{figure}[t]
+\centering
+\begin{minipage}[t]{0.48\linewidth}
+\centering
+\includegraphics[width=\linewidth]{psi}
+\caption{PSI of each feature against FY2001--04. Gray lines are the other 13
+features.}
+\label{fig:psi}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.48\linewidth}
+\centering
+\includegraphics[width=\linewidth]{reliability}
+\caption{Reliability of XGBoost on the full test set by decile of prediction.
+The dashed line is perfect calibration.}
+\label{fig:rel}
+\end{minipage}
+\end{figure}
+
+\begin{table}[t]
+\centering\small
+\input{tables/calibration}
+\caption{Expected calibration error on FY2006--10. Platt and isotonic are fit on
+FY2005. The prior methods apply the Saerens et al.\ correction to the Platt
+output, with the test default rate estimated by EM or set to the true
+\V{split.test.rate}.}
+\label{tab:cal}
+\end{table}
+
+Table~\ref{tab:cal} and Figure~\ref{fig:rel} show the calibration results.
+Uncalibrated XGBoost has ECE \V{cal.c_xgboost.none.ece} and a mean prediction of
+\V{cal.c_xgboost.none.meanpred}. Platt scaling on FY2005 lowers ECE to
+\V{cal.c_xgboost.platt.ece} and raises the mean to
+\V{cal.c_xgboost.platt.meanpred}, close to the FY2005 rate of
+\V{split.val.rate}. Isotonic regression
+gives \V{cal.c_xgboost.isotonic.ece}. Both learn the validation default rate and
+cannot learn the higher test rate.
+
+The EM prior estimate moves the wrong way. For XGBoost it estimates a test
+default rate of \V{cal.c_xgboost.priorshiftem.prior}, below the FY2005 rate of
+\V{split.val.rate}, and ECE rises to \V{cal.c_xgboost.priorshiftem.ece}. Every
+EM estimate in Table~\ref{tab:cal} is below \V{split.val.rate}. Under pure label shift, the
+distribution of features within each class stays fixed, and EM would recover a
+rate near the true \V{split.test.rate}. Instead, the model's scores
+make crisis-era loans look lower-risk than FY2005 loans, although more of them
+defaulted. This is evidence of a change in $p(x \mid y)$, not only in $p(y)$.
+
+With the true test rate, ECE falls to \V{cal.c_xgboost.priorshiftoracle.ece} for
+XGBoost and \V{cal.c_logistic.priorshiftoracle.ece} for logistic regression.
+One log-odds offset fixes most of the calibration error, so the error is
+mostly a level shift on top of a ranking that still works. The oracle uses test
+labels and is not available at approval time.
+
+\subsection{ICL context experiments (RQ2)}
+
+\begin{table}[t]
+\centering\small
+\begin{tabularx}{\linewidth}{lXccccc}
+\toprule
+Run & Change from \texttt{00\_baseline} & Val AUC & Test AUC & \makecell{Test AUC\\new biz} & \makecell{Test\\Brier} & \makecell{Test\\mean pred.}\\
+\midrule
+00 & none (TabPFN, 10k context, 3 draws) & 0.734 & 0.695 & 0.651 & 0.245 & 0.169\\
+10 & context from FY2003--04 only        & 0.736 & 0.693 & 0.643 & 0.245 & 0.167\\
+11 & context from FY2004 only            & 0.741 & 0.693 & 0.659 & 0.239 & 0.180\\
+12 & 50\% defaults in context            & 0.737 & 0.678 & 0.647 & 0.221 & 0.455\\
+20 & shuffled context row order          & 0.734 & 0.695 & 0.651 & 0.245 & 0.169\\
+30 & context size 2,000                  & 0.704 & 0.678 & 0.626 & 0.248 & 0.168\\
+31 & context size 20,000                 & 0.740 & 0.700 & 0.667 & 0.243 & 0.170\\
+40 & + target-encoded 4-digit NAICS      & 0.738 & 0.701 & 0.661 & 0.241 & 0.175\\
+41 & drop the 2 bank features            & 0.699 & 0.682 & 0.647 & 0.253 & 0.155\\
+50 & TabICL instead of TabPFN            & 0.729 & 0.691 & 0.647 & 0.255 & 0.148\\
+\bottomrule
+\end{tabularx}
+\caption{Context experiments on the fixed 5,000-loan validation and test
+samples, carried over from the midterm report. Their per-loan predictions were
+not kept, so they have no bootstrap intervals.}
+\label{tab:icl}
+\end{table}
+
+Table~\ref{tab:icl} repeats the midterm's context experiments. On the sample,
+test AUC varies across the 3 draws of \texttt{00\_baseline} with a standard
+deviation of \V{noise.00_baseline.drawstdtest}, and the mean per-loan standard
+deviation of the predicted probability is \V{noise.00_baseline.pstd}. On the full
+test set, the draw standard deviation of TabPFN's test AUC is
+\V{noise.60_tabpfn_full.drawstdtest}. Differences under about 0.01 AUC in
+Table~\ref{tab:icl} are within noise. The effects below are larger.
+\begin{itemize}
+  \item Dropping the bank features lowers validation AUC from 0.734 to 0.699.
+  \item A 2,000-loan context lowers test AUC to 0.678. Doubling to 20,000 adds
+        0.005 at about twice the run time.
+  \item A 50\% default context raises the mean prediction to 0.455 and improves
+        Brier from 0.245 to 0.221, but lowers AUC to 0.678.
+\end{itemize}
+
+\subsection{Censoring}\label{sec:censor}
+The data end on \V{vint.dataend}. A FY2010 loan was observed for about
+\V{vint.2010.months} months and a FY2009 loan for \V{vint.2009.months}, while the
+90th percentile of months to charge-off among FY2001--04 defaults is
+\V{vint.2004.p90} to \V{vint.2001.p90}. Within a \V{vint.2010.months}-month window, FY2001--04
+vintages showed only \V{vint.2001.w2010} to \V{vint.2004.w2010} of their eventual
+defaults, and FY2006--08 vintages \V{vint.2006.w2010} to \V{vint.2008.w2010}. The
+archive also appears to hold only resolved loans: \V{vint.2007.loans} for FY2007,
+\V{vint.2010.loans} for FY2010 and \V{vint.2014.loans} for FY2014. The observed
+FY2009--10 default rates are therefore lower bounds for those vintages. This
+selection may add to the policy change in Section~\ref{sec:sba}.
+
+% ================================================================ DISCUSSION
+\section{Discussion}
+
+\paragraph{RQ1.} Averaged over FY2006--10, the in-context learners do not beat
+XGBoost by a meaningful margin. On the 5,000-loan sample TabPFN's lead is
+\V{boot.00_baseline.all.diff} [\V{boot.00_baseline.all.lo},
+\V{boot.00_baseline.all.hi}], and on the full test set it is
+\V{boot.60_tabpfn_full.all.diff} [\V{boot.60_tabpfn_full.all.lo},
+\V{boot.60_tabpfn_full.all.hi}]. That interval holds the context draws fixed,
+and two of TabPFN's three single draws score below XGBoost. All models share one
+ceiling near AUC 0.69 and one calibration failure. The FY2009--10 split has one
+cause. XGBoost learned that a 100\% guarantee means no default, a rule that held
+in every training year and failed once ARC loans began. TabPFN learned the same
+rule less sharply, so in-context learning did not protect it from the policy
+change. Without \texttt{sba\_share}, TabPFN scores higher in FY2009--10 than
+every other run, including the XGBoost refit without the feature
+(\V{abl.refit.nothing.2009.auc} and \V{abl.refit.nothing.2010.auc}). We have
+bootstrap intervals only against XGBoost, so the lead over the other runs is a
+point estimate.
+
+\paragraph{RQ2.} Context size and the bank features matter. A 2,000-loan context
+costs about 0.017 test AUC, and the bank features about 0.035 validation AUC.
+Context time window and row order do not matter within noise. Draw-to-draw noise
+is about \V{noise.00_baseline.drawstdtest} AUC, so a single draw cannot resolve
+a 0.01 difference between settings.
+
+\paragraph{Practical reading.} A lender using XGBoost from 2006 would have
+predicted a default rate of \V{year.2006.all.xgbmean} for FY2006 loans, where
+\V{year.2006.all.rate} occurred. Treating \texttt{sba\_share} as a
+policy variable that can change meaning, not as a risk signal, removes the
+FY2009--10 collapse and costs at most \V{abl.refit.maxloss.2005to2008} AUC in
+FY2005--08.
+
+% ================================================================ LIMITATIONS
+\section{Limitations}
+\begin{itemize}
+  \item The context experiments in Table~\ref{tab:icl} score a 5,000-loan
+        sample with 3 draws. Only the baseline TabPFN and TabICL settings and
+        TabPFN without \texttt{sba\_share} were rerun on the full test set.
+  \item FY2009--10 labels are censored, and the archive holds only resolved
+        loans, so AUC there describes the resolved population. We do not
+        measure how much this selection adds to the documented policy change.
+  \item The label-timing leak is unmeasured, and the bank default rate, the
+        strongest feature, uses the same late charge-offs.
+  \item SHAP analysis covers XGBoost and logistic regression only. For TabPFN
+        we measured the effect of dropping \texttt{sba\_share}, not what it
+        learned from the feature.
+\end{itemize}
+
+% ================================================================ CHANGES
+\section{Changes since the midterm}
+\begin{itemize}
+  \item The midterm's preliminary bootstrap put TabPFN's lead over XGBoost at
+        $+0.071$ in FY2009 and $+0.092$ in FY2010. The committed script, with
+        1,000 resamples stratified by year, gives
+        \V{boot.00_baseline.FY2009.diff} and \V{boot.00_baseline.FY2010.diff} on
+        the same sample.
+  \item The midterm framed the open question as ``XGBoost overfits'' against
+        ``in-context learners are more robust''. The answer is neither in
+        general. A 2009 policy change gave one feature a new meaning.
+  \item Not done from the midterm plan: decision thresholds and expected-loss
+        metrics, DeLong tests, 5-draw ICL runs, and a TabPFN run on relabeled
+        data.
+\end{itemize}
+
+% ================================================================ TEAM
+\section{Team contributions}
+{\small
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{2.3cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X}
+\toprule
+Member & First month (to Nov 2) & Second period (Nov 2--Dec 7)\\
+\midrule
+Ben Majkut & Wrote the code base: cleaning, leakage test, features, time split
+             with out-of-fold bank features, baselines, TabPFN/TabICL script and
+             harness; ran the ten context experiments; wrote the experiment notes.
+           & \fillin{Ben's work this period}\\
+\addlinespace
+Manthan Acharya & Reproduced the pipeline and baselines from a clean setup; found
+             the label-timing leak; per-year comparison of all four models;
+             drafted the midterm report.
+           & Full-test TabPFN and TabICL runs; LightGBM, random forest and
+             ablation runs (\texttt{classic.py}); label-timing relabel
+             experiment; SHAP shift analysis; paired bootstrap and calibration
+             (\texttt{evaluate.py}); leakage unit tests; results dashboard;
+             final report draft.\\
+\addlinespace
+Manny Castillo & Literature review on SBA default prediction and tabular
+             foundation models; helped choose the time split and the crisis-shift
+             framing of RQ1.
+           & \fillin{Manny's work this period}\\
+\addlinespace
+Shiyu Chen & Exploratory analysis of the raw data that fed the cleaning rules;
+             reviewed the leakage analysis and the bank-feature design.
+           & \fillin{Shiyu's work this period}\\
+\bottomrule
+\end{tabularx}}
+
+
+% ================================================================ REFERENCES
+\begin{thebibliography}{99}\small
+\setlength{\itemsep}{0pt}\setlength{\parsep}{0pt}
+
+\bibitem{li2018}
+M.~Li, A.~Mickel, and S.~Taylor,
+``Should this loan be approved or denied?: A large dataset with class assignment
+guidelines,''
+\emph{Journal of Statistics Education}, vol.~26, no.~1, pp.~55--66, 2018.
+
+\bibitem{kaggle}
+M.~Toktogaraev,
+``Should this loan be approved or denied?'' Kaggle dataset, 2020.
+[Online]. Available:
+\url{https://www.kaggle.com/datasets/mirbektoktogaraev/should-this-loan-be-approved-or-denied}
+
+\bibitem{tabpfn}
+N.~Hollmann, S.~M\"uller, L.~Purucker, A.~Krishnakumar, M.~K\"orfer, S.~B.~Hoo,
+R.~T.~Schirrmeister, and F.~Hutter,
+``Accurate predictions on small data with a tabular foundation model,''
+\emph{Nature}, vol.~637, pp.~319--326, 2025.
+
+\bibitem{tabpfn1}
+N.~Hollmann, S.~M\"uller, K.~Eggensperger, and F.~Hutter,
+``TabPFN: A transformer that solves small tabular classification problems in a
+second,'' in \emph{Proc.\ Int.\ Conf.\ Learning Representations (ICLR)}, 2023.
+
+\bibitem{tabicl}
+J.~Qu, D.~Holzm\"uller, G.~Varoquaux, and M.~Le~Morvan,
+``TabICL: A tabular foundation model for in-context learning on large data,''
+in \emph{Proc.\ Int.\ Conf.\ Machine Learning (ICML)}, 2025.
+
+\bibitem{xgboost}
+T.~Chen and C.~Guestrin,
+``XGBoost: A scalable tree boosting system,''
+in \emph{Proc.\ 22nd ACM SIGKDD Int.\ Conf.\ Knowledge Discovery and Data Mining},
+2016, pp.~785--794.
+
+\bibitem{lightgbm}
+G.~Ke, Q.~Meng, T.~Finley, T.~Wang, W.~Chen, W.~Ma, Q.~Ye, and T.-Y.~Liu,
+``LightGBM: A highly efficient gradient boosting decision tree,''
+in \emph{Advances in Neural Information Processing Systems 30}, 2017.
+
+\bibitem{breiman}
+L.~Breiman,
+``Random forests,''
+\emph{Machine Learning}, vol.~45, no.~1, pp.~5--32, 2001.
+
+\bibitem{sklearn}
+F.~Pedregosa \emph{et al.},
+``Scikit-learn: Machine learning in Python,''
+\emph{Journal of Machine Learning Research}, vol.~12, pp.~2825--2830, 2011.
+
+\bibitem{targetenc}
+D.~Micci-Barreca,
+``A preprocessing scheme for high-cardinality categorical attributes in
+classification and prediction problems,''
+\emph{ACM SIGKDD Explorations Newsletter}, vol.~3, no.~1, pp.~27--32, 2001.
+
+\bibitem{brier}
+G.~W.~Brier,
+``Verification of forecasts expressed in terms of probability,''
+\emph{Monthly Weather Review}, vol.~78, no.~1, pp.~1--3, 1950.
+
+\bibitem{platt}
+J.~Platt,
+``Probabilistic outputs for support vector machines and comparisons to
+regularized likelihood methods,''
+in \emph{Advances in Large Margin Classifiers}, MIT Press, 1999, pp.~61--74.
+
+\bibitem{priorshift}
+M.~Saerens, P.~Latinne, and C.~Decaestecker,
+``Adjusting the outputs of a classifier to new a priori probabilities: A simple
+procedure,'' \emph{Neural Computation}, vol.~14, no.~1, pp.~21--41, 2002.
+
+\bibitem{bootstrap}
+B.~Efron and R.~J.~Tibshirani,
+\emph{An Introduction to the Bootstrap}. Chapman \& Hall, 1993.
+
+\bibitem{shap}
+S.~M.~Lundberg and S.-I.~Lee,
+``A unified approach to interpreting model predictions,''
+in \emph{Advances in Neural Information Processing Systems 30}, 2017.
+
+\bibitem{treeshap}
+S.~M.~Lundberg, G.~Erion, H.~Chen, A.~DeGrave, J.~M.~Prutkin, B.~Nair, R.~Katz,
+J.~Himmelfarb, N.~Bansal, and S.-I.~Lee,
+``From local explanations to global understanding with explainable AI for
+trees,'' \emph{Nature Machine Intelligence}, vol.~2, no.~1, pp.~56--67, 2020.
+
+\bibitem{arc}
+U.S. Small Business Administration,
+``America's Recovery Capital (ARC) Loan Program,''
+13 CFR \S\,120.398. [Online]. Available:
+\url{https://www.law.cornell.edu/cfr/text/13/120.398}
+
+\bibitem{recovery502}
+U.S. Small Business Administration,
+``Business Loan Program Temporary Increased Guaranty Percentage,''
+\emph{Federal Register}, vol.~74, no.~108, pp.~27199--27202, 8 June 2009,
+doc.~E9-13307. [Online]. Available:
+\url{https://www.govinfo.gov/content/pkg/FR-2009-06-08/html/E9-13307.htm}
+
+\end{thebibliography}
+
+\end{document}
