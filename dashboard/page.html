@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SBA loan default scorer</title>
+<style>/*STYLE*/</style>
+</head>
+<body>
+<main>
+<header>
+  <p class="kicker">CSE 4705 &middot; Final project</p>
+  <h1>Will this SBA loan default?</h1>
+  <p class="dek">Enter a 7(a) loan application to score it. The model is XGBoost trained on FY2001-04 approvals, and every score comes with the inputs that drove it. Sections 1-6 show how the model did on {{test_loans}} FY2006-10 loans and where it breaks.</p>
+  <div class="meta"><span>Train FY2001-04 &middot; validate FY2005 &middot; test FY2006-10</span><button id="theme" type="button">Dark mode</button></div>
+  <nav><a href="#score">Score a loan</a><a href="#level">1 Common ceiling</a><a href="#year">2 By year</a><a href="#why">3 The cause</a><a href="#ablate">4 Other models</a><a href="#censor">5 Censoring</a><a href="#table">6 Table</a></nav>
+</header>
+
+<section id="score">
+  <h2>Score a loan</h2>
+  <p>The default model leaves out the guaranteed share, which changed meaning in 2009 (section 3). Without it, XGBoost scores {{xgb_nosba_all}} AUC on FY2006-10 and {{xgb_nosba_2010}} in FY2010, against {{xgb_all2}} and {{xgb_2010}} with it. The raw model output runs low: models trained on FY2001-04 predict {{meanpred_range}} default where {{test_rate}} of test loans defaulted. So the card reports the loan's rank among test loans and how often loans ranked like it defaulted.</p>
+  <div class="scorer">
+    <form id="loan" autocomplete="off">
+      <div class="examples"><label>Start from a test loan <select id="ex"></select></label><button type="button" id="ex-random">Random</button></div>
+      <fieldset><legend>Loan</legend>
+        <label>Amount approved <span class="money"><input id="GrAppv" type="number" min="1000" step="1000" required></span></label>
+        <label>SBA-guaranteed amount <span class="money"><input id="SBA_Appv" type="number" min="0" step="500" required></span><small id="share-note"></small></label>
+        <label>Revolving line of credit <select id="RevLineCr"><option value="N">No</option><option value="Y">Yes</option><option value="">Not recorded</option></select></label>
+        <label>LowDoc program <select id="LowDoc"><option value="N">No</option><option value="Y">Yes</option><option value="">Not recorded</option></select></label>
+      </fieldset>
+      <fieldset><legend>Business</legend>
+        <label>State <select id="State"></select></label>
+        <label>Industry (NAICS sector) <select id="NAICS"></select></label>
+        <label>Employees <input id="NoEmp" type="number" min="0" step="1"></label>
+        <label>Jobs created <input id="CreateJob" type="number" min="0" step="1"></label>
+        <label>Jobs retained <input id="RetainedJob" type="number" min="0" step="1"></label>
+        <label>Business age <select id="NewExist"><option value="1">Existing (2+ years)</option><option value="2">New (under 2 years)</option><option value="">Not recorded</option></select></label>
+        <label>Location <select id="UrbanRural"><option value="1">Urban</option><option value="2">Rural</option><option value="">Not recorded</option></select></label>
+        <label class="check"><input id="FranchiseCode" type="checkbox"> Franchise</label>
+      </fieldset>
+      <fieldset><legend>Lender</legend>
+        <label>Lender name <input id="Bank" list="banks" spellcheck="false"><datalist id="banks"></datalist><small id="bank-note"></small></label>
+        <label>Lender's state <select id="BankState"></select></label>
+      </fieldset>
+    </form>
+    <div class="result" aria-live="polite">
+      <div class="model-pick" role="radiogroup" aria-label="Model">
+        <label><input type="radio" name="model" value="c_xgboost_no_sba_share" checked> Without guaranteed share</label>
+        <label><input type="radio" name="model" value="c_xgboost"> Original XGBoost</label>
+      </div>
+      <div id="verdict"></div>
+      <dl id="stats"></dl>
+      <div class="policy">
+        <label for="decline">Decline the riskiest <output id="decline-out"></output> of loans</label>
+        <input id="decline" type="range" min="0" max="0.6" step="0.01" value="0.2">
+        <p id="policy-note"></p>
+      </div>
+      <p id="other-model"></p>
+    </div>
+  </div>
+  <figure id="f-why"><h3 id="why-title">Why the model scored this loan as it did</h3>
+    <p class="sub">TreeSHAP contribution of each input, in log-odds. They add up from the average training loan to this loan's score. Red raises risk, blue lowers it.</p><div class="chart"></div>
+    <figcaption>Computed in this page from the model's {{scorer_trees}} trees and checked against xgboost on {{parity_loans}} test loans (tests/test_scorer_parity.py).</figcaption></figure>
+  <div class="pair">
+    <figure id="f-whatif"><h3 id="whatif-title">What if one input changed?</h3>
+      <p class="sub">Model output as one input varies and the rest stay as entered.</p><p class="control"><label>Vary <select id="whatif-feature"></select></label></p><div class="chart"></div>
+      <figcaption>The dot is the loan as entered.</figcaption></figure>
+    <figure id="f-gains"><h3 id="gains-title">How many defaults a cutoff catches</h3>
+      <p class="sub">FY2006-10 test loans ranked by this model's score. The vertical line is the cutoff and the dot is this loan.</p><div class="chart"></div>
+      <figcaption>Source: the model's saved predictions on all test loans.</figcaption></figure>
+  </div>
+</section>
+
+<section id="level">
+  <h2><span class="n">1</span>Every model lands in the same place</h2>
+  <p>Logistic regression, boosted trees, a random forest and both in-context learners reach nearly the same test AUC, and all of them under-predict default by about half. The gap is a shift in level, not a failure to rank loans.</p>
+  <figure id="f-auc"><h3>Full-data tree models lose {{tree_drop}} AUC from validation to test and the in-context learners {{icl_drop}}; the best test AUC is {{best_test_auc}}.</h3>
+    <p class="sub">ROC AUC per run, validation to test.</p><div class="legend"></div><div class="chart"></div>
+    <figcaption>Source: metrics.csv. Test is FY2006-10. In-context runs marked as samples score 5,000 test loans, not all of them.</figcaption></figure>
+  <figure id="f-level"><h3>Every model trained on the real labels predicts {{meanpred_range}} default; {{test_rate}} of test loans defaulted.</h3>
+    <p class="sub">Mean predicted default probability per run. The vertical line is the actual test default rate.</p><div class="chart"></div>
+    <figcaption>Source: metrics.csv. The relabeled run is the outlier at {{relabel_mean}}; section 4 explains it.</figcaption></figure>
+  <div class="pair">
+    <figure id="f-rel"><h3>Platt scaling and isotonic regression lift XGBoost toward the diagonal but stay below it.</h3>
+      <p class="sub">Reliability curve, XGBoost on the full test set.</p><div class="legend"></div><div class="chart"></div>
+      <figcaption>Source: reliability.csv.</figcaption></figure>
+    <figure id="f-ece"><h3>Recalibration cuts ECE from {{ece_none}} to {{ece_platt}}; EM estimates a {{em_prior}} prior and makes it worse.</h3>
+      <p class="sub">Expected calibration error by method. The oracle uses the true {{test_rate1}} test prior.</p><div class="chart"></div>
+      <figcaption>Source: calibration.csv.</figcaption></figure>
+  </div>
+</section>
+
+<section id="year">
+  <h2><span class="n">2</span>XGBoost holds until FY2009, then collapses</h2>
+  <p>Averaged over the test years, XGBoost looks marginally better than logistic regression. Split by year, the two models behave differently.</p>
+  <div class="pair">
+    <figure id="f-year-auc"><h3>Logistic regression holds at {{lr_2009}} and {{lr_2010}} in FY2009-10 while XGBoost falls to {{xgb_2009}} and {{xgb_2010}}.</h3>
+      <p class="sub">ROC AUC by approval year. Training years are scored in-sample.</p><div class="legend"></div><div class="chart"></div>
+      <figcaption>Source: default_rate_by_year.csv.</figcaption></figure>
+    <figure id="f-year-rate"><h3>Default peaks at {{peak_rate}} in {{peak_fy}}; neither model's average prediction leaves {{pred_year_range}}.</h3>
+      <p class="sub">Actual and mean predicted default rate by approval year.</p><div class="legend"></div><div class="chart"></div>
+      <figcaption>Source: default_rate_by_year.csv.</figcaption></figure>
+  </div>
+  <figure id="f-boot"><h3>Logistic regression trails XGBoost through FY2008, then leads by {{lr_lead_2009}} in FY2009 and {{lr_lead_2010}} in FY2010.</h3>
+    <p class="sub">AUC minus XGBoost's AUC on the same loans, with 95% paired bootstrap intervals. Right of zero beats XGBoost.</p><div class="legend"></div><div class="chart"></div>
+    <figcaption>Source: bootstrap.csv. Sampled in-context runs have wide intervals because they share only 5,000 loans.</figcaption></figure>
+</section>
+
+<section id="why">
+  <h2><span class="n">3</span>The cause is a policy change to sba_share</h2>
+  <p>Through FY2008 no loan with a 100% guarantee defaulted. In 2009 the Recovery Act changed what high guarantees were used for. America's Recovery Capital (ARC) loans were 100% guaranteed, capped at $35,000, and paid existing debt of viable small businesses in immediate financial hardship (<a href="https://www.law.cornell.edu/cfr/text/13/120.398">13 CFR 120.398</a>). Section 502 let SBA guarantee up to 90% of regular 7(a) loans (<a href="https://www.govinfo.gov/content/pkg/FR-2009-06-08/html/E9-13307.htm">Federal Register, 8 June 2009</a>). XGBoost kept the old meaning.</p>
+  <figure id="f-arc"><h3>Until 2009Q1 at most {{full_35k_max_before}} of 100%-guaranteed loans in a quarter were $35,000 or less; in 2009Q3, {{q_full_35k_2009Q3}} were.</h3>
+    <p class="sub">Share of each calendar quarter's approvals at a 90% and a 100% guarantee that were $35,000 or less, the ARC cap.</p><div class="legend"></div><div class="chart"></div>
+    <figcaption>Source: guarantee_by_quarter.csv, sba_share_population.csv. At a 100% guarantee, {{full_35k_early}} of FY2001-08 loans and {{full_35k_late}} of FY2009-10 loans were $35,000 or less, and {{full_exact_35k_late}} of FY2009-10 loans were exactly $35,000. Approvals at 100% fell to {{q_full_2009Q1}} in 2009Q1 and rose from {{q_full_2009Q2}} in 2009Q2 to {{q_full_2009Q3}} in 2009Q3. Loans at 90% grow from {{ninety_loans_early}} in FY2001-08 to {{ninety_loans_late}} in FY2009-10, and per quarter from {{q_ninety_2009Q1}} in 2009Q1 to {{q_ninety_2009Q2}} in 2009Q2.</figcaption></figure>
+  <figure id="f-sba"><h3>A 100% guarantee never defaulted through FY2008; in FY2009-10, {{full_rate_late}} of those loans did.</h3>
+    <p class="sub">Default rate by guaranteed share of the loan.</p><div class="legend"></div><div class="chart"></div>
+    <figcaption>Source: sba_share_population.csv. {{full_defaults_early}} defaults among {{full_loans_early}} loans at 100% through FY2008; {{full_loans_late}} loans at 100% in FY2009-10.</figcaption></figure>
+  <figure id="f-shap"><h3>XGBoost still prices a 100% guarantee at {{shap_full_late}} log-odds in FY2009-10; the data now say {{obs_full_late}}.</h3>
+    <p class="sub">Learned effect against observed shift in default log-odds, by guarantee level. Observed values near -8 reflect bins with no defaults.</p><div class="legend"></div><div class="chart"></div>
+    <figcaption>Source: shap_dependence.csv, XGBoost. Bins under 300 loans are omitted.</figcaption></figure>
+  <div class="pair">
+    <figure id="f-psi"><h3>sba_share shifted more than any other feature: PSI {{psi_2009}} and {{psi_2010}} in FY2009-10.</h3>
+      <p class="sub">Population stability index against train, by approval year. Cells below 0.25 are unlabeled.</p><div class="chart"></div>
+      <figcaption>Source: feature_shift.csv.</figcaption></figure>
+    <figure id="f-imp"><h3>XGBoost leans harder on sba_share over time: mean |SHAP| rises from {{imp_train}} to {{imp_2010}}.</h3>
+      <p class="sub">Mean absolute SHAP by period, XGBoost. Cells below 0.3 are unlabeled.</p><div class="chart"></div>
+      <figcaption>Source: shap_importance.csv.</figcaption></figure>
+  </div>
+  <figure id="f-ablate"><h3>Removing sba_share's SHAP lifts FY2010 AUC from {{xgb_2010}} to {{abl_sba_2010}}; removing any other feature gains at most {{abl_other_max}}, and removing bank_default_rate costs up to {{abl_bank_cost}}.</h3>
+    <p class="sub">Change in AUC when one feature's SHAP contribution is subtracted from the margin.</p><div class="legend"></div><div class="chart"></div>
+    <figcaption>Source: shap_ablation_auc.csv. Refitting XGBoost with sba_share held constant scores {{refit_2010}} in FY2010, and refitting with the column dropped scores {{xgb_nosba_2010_3}}.</figcaption></figure>
+  <figure id="f-single"><h3>Scored with train-period default rates, sba_share falls from {{sfa_2004}} AUC in FY2004 to {{sfa_2010}} in FY2010.</h3>
+    <p class="sub">AUC of each feature alone. Below 0.5 means the train-period ordering has reversed.</p><div class="legend"></div><div class="chart"></div>
+    <figcaption>Source: single_feature_auc.csv.</figcaption></figure>
+  <p>The policy change is documented, and its timing and $35,000 cap match the data. Selection may still add to the shift, because the archive holds only resolved loans (section 5), and this analysis does not separate the two. The fix that works is to drop sba_share or treat it as a policy variable.</p>
+</section>
+
+<section id="ablate">
+  <h2><span class="n">4</span>Other models and ablations</h2>
+  <p>Shallower trees, smaller training sets and simpler models soften the damage, and none beats the ceiling from section 1. TabPFN learned the guarantee rule too, less sharply than XGBoost. Without sba_share its FY2009 AUC rises from {{tabpfn_2009}} to {{nosba_2009}} and its FY2010 AUC from {{tabpfn_2010}} to {{nosba_2010}}, while its FY2006-10 AUC moves from {{tabpfn_all}} to {{nosba_all}}. That makes it the best full-test run in both years. Over FY2006-10, TabPFN's {{tabpfn_lead}} lead over XGBoost holds for the three-draw average only: its single draws score {{tabpfn_draws}}, against XGBoost's {{xgb_all}}.</p>
+  <figure id="f-ablation"><h3>In FY2010 the linear models, 10k-context XGBoost and both TabPFN runs score {{fy2010_holds}}; every other full-test run scores {{fy2010_falls}}.</h3>
+    <p class="sub">ROC AUC on all test loans, FY2009 and FY2010, sorted by FY2010.</p><div class="legend"></div><div class="chart"></div>
+    <figcaption>Source: metrics.csv. Open rings score the 5,000-loan sample and are not directly comparable to full-test runs.</figcaption></figure>
+  <p id="relabel"></p>
+</section>
+
+<section id="censor">
+  <h2><span class="n">5</span>Censoring: recent vintages are still maturing</h2>
+  <p>Defaults are recorded as charge-offs, which arrive years after approval. The data end on {{data_end}}, so a FY2010 loan is seen for far less of its life than a FY2001 loan.</p>
+  <figure id="f-cens"><h3>Cumulative charge-offs keep climbing for years, and later vintages are cut off earlier.</h3>
+    <p class="sub">Share of each vintage's loans charged off by months since approval.</p>
+    <div class="legend"><span>FY2001<i class="ramp" style="background:linear-gradient(90deg,color-mix(in oklab,var(--seq-hi) 50%,var(--seq-lo)),var(--seq-hi))"></i>FY2010</span></div><div class="chart"></div>
+    <figcaption>Source: chargeoff_months.csv, vintage_coverage.csv. Each point closes a 12-month bin; a curve ends where its vintage ends.</figcaption></figure>
+  <figure id="f-window"><h3>FY2009-10 loans were followed for {{months_2009}} and {{months_2010}} months, less than the 90th-percentile charge-off lag of FY2001-04 loans ({{p90_train}}).</h3>
+    <p class="sub">Months to charge-off among observed defaults, against the months each vintage was observed.</p><div class="legend"></div><div class="chart"></div>
+    <figcaption>Source: vintage_coverage.csv. Later vintages' lag statistics are themselves truncated.</figcaption></figure>
+</section>
+
+<section id="table">
+  <h2><span class="n">6</span>Every run, every segment</h2>
+  <div class="filters"><label>Split <select id="sel-split"></select></label><label>Segment <select id="sel-seg"></select></label><span>Click a column to sort.</span></div>
+  <div class="tablev" id="metrics-table"></div>
+</section>
+
+<footer>Built by dashboard/build.py from analysis/*.csv and dashboard/model/scorer.json (dashboard/export_model.py). Analysis code: experiments/shift_analysis.py. Hover or focus any mark for values; every figure has a Table view.</footer>
+</main>
+<div id="tip"></div>
+<script>/*DATA*/</script>
+<script>/*SCRIPT*/</script>
+</body>
+</html>

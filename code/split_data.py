@@ -39,6 +39,21 @@ def bank_stats(train):
     return g["n"], rate
 
 
+def add_bank_features(train, val, test):
+    """Fill the two bank features in place on frames that carry a Bank column."""
+    n, rate = bank_stats(train)
+    for part in (val, test):
+        part["log_bank_loans"] = np.log1p(part["Bank"].map(n).fillna(0))
+        part["bank_default_rate"] = part["Bank"].map(rate)
+
+    train["log_bank_loans"] = np.log1p(train["Bank"].map(n).fillna(0))
+    train["bank_default_rate"] = np.nan
+    for fit_idx, fill_idx in KFold(5, shuffle=True, random_state=SEED).split(train):
+        _, r = bank_stats(train.iloc[fit_idx])
+        train.iloc[fill_idx, train.columns.get_loc("bank_default_rate")] = (
+            train["Bank"].iloc[fill_idx].map(r).values)
+
+
 def main():
     feat_path = sys.argv[1] if len(sys.argv) > 1 else "sba_features.csv"
     clean_path = sys.argv[2] if len(sys.argv) > 2 else "sba_clean.csv"
@@ -52,19 +67,7 @@ def main():
     val = df[fy.between(*VAL_YEARS)].copy()
     test = df[fy.between(*TEST_YEARS)].copy()
 
-    # Val / test: stats from all of train
-    n, rate = bank_stats(train)
-    for part in (val, test):
-        part["log_bank_loans"] = np.log1p(part["Bank"].map(n).fillna(0))
-        part["bank_default_rate"] = part["Bank"].map(rate)
-
-    # Train: out-of-fold stats
-    train["log_bank_loans"] = np.log1p(train["Bank"].map(n).fillna(0))
-    train["bank_default_rate"] = np.nan
-    for fit_idx, fill_idx in KFold(5, shuffle=True, random_state=SEED).split(train):
-        _, r = bank_stats(train.iloc[fit_idx])
-        train.iloc[fill_idx, train.columns.get_loc("bank_default_rate")] = (
-            train["Bank"].iloc[fill_idx].map(r).values)
+    add_bank_features(train, val, test)
 
     for name, part in [("train", train), ("val", val), ("test", test)]:
         part.drop(columns="Bank").to_csv(f"{name}.csv", index=False)

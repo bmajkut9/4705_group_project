@@ -1,0 +1,658 @@
+\documentclass[11pt]{article}
+
+% ---------------------------------------------------------------- packages
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{multirow}
+\usepackage{makecell}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.17}
+\usepackage{caption}
+\usepackage[hidelinks]{hyperref}
+
+\setlist{itemsep=2pt,topsep=3pt}
+\captionsetup{font=small,labelfont=bf}
+
+% Red, bracketed text marks information the team still has to fill in.
+\newcommand{\fillin}[1]{\textcolor{red}{[\textit{#1}]}}
+
+\title{\vspace{-1.5em}Predicting SBA Loan Defaults Under Distribution Shift:\\
+Gradient Boosting vs.\ Tabular In-Context Learning\\[4pt]
+\large CSE 4705 Artificial Intelligence --- Mid-Term Report}
+\author{Ben Majkut \and Manthan Acharya \and Manny Castillo \and Shiyu Chen}
+\date{November 2026}
+
+\begin{document}
+\maketitle
+
+% ================================================================ ABSTRACT
+\begin{abstract}
+\noindent
+We predict whether a U.S.\ Small Business Administration (SBA) guaranteed loan
+will be charged off, using only information available when the loan is
+approved. We use the 507,571 loans approved in fiscal years 2001--2010 from the
+public SBA National dataset, split by time: models learn from pre-crisis loans (FY2001--2004), are tuned on FY2005,
+and are tested on the FY2006--2010 vintages hit by the 2008 financial crisis,
+whose default rate (35.8\%) is more than double the training rate (14.6\%).
+We have built a leakage-checked data pipeline, logistic regression and XGBoost
+baselines, and a harness for the pretrained in-context learners TabPFN and
+TabICL, and run ten context experiments. On a shared 5,000-loan test sample,
+TabPFN reaches ROC-AUC 0.695, TabICL 0.691 and XGBoost 0.689. Every model
+underestimates the crisis default rate, predicting about 17\% against an actual
+36\%. Bank default-rate features help most and context size matters, while row
+order and recent-year selection do not. By approval year, XGBoost drops sharply
+in FY2009 (0.586) and reaches chance in FY2010, while logistic regression and
+the in-context learners stay above 0.63 in both years. For the rest of the
+project we will work on calibration, run proper significance tests, and measure
+a label-timing leak we found.
+\end{abstract}
+
+% ================================================================ INTRO
+\section{Introduction}
+
+\paragraph{Problem.}
+The SBA guarantees part of each loan a partner bank makes to a small business.
+If the borrower defaults, the government covers the guaranteed share, so both the
+bank and the SBA have an interest in estimating default risk at approval time. We
+frame this as binary classification: given the attributes of a loan known on its
+approval date (amount, guaranteed share, industry, location, business size and
+age, lending bank, etc.), predict whether it will be charged off
+(\texttt{default}\,=\,1) or paid in full (\texttt{default}\,=\,0).
+
+\paragraph{Goal.}
+Our goal is to compare classical supervised models (regularized logistic
+regression and gradient-boosted trees) with recent \emph{pretrained tabular
+foundation models} that predict by in-context learning (ICL). We use
+TabPFN~\cite{tabpfn} and TabICL~\cite{tabicl}. The idea goes back to the
+original TabPFN~\cite{tabpfn1}. Neither model trains on the target data:
+a sample of labeled rows (the \emph{context}) is passed to a transformer
+together with the rows to predict, and the model infers the label in a single
+forward pass.
+We focus on two questions:
+\begin{enumerate}[label=\textbf{RQ\arabic*}]
+  \item How do in-context learners compare with XGBoost and logistic regression
+        when the test period is a different economic regime (the 2008 crisis)
+        from the training period?
+  \item Because an ICL model sees only a sample of the training data, how much do
+        its predictions depend on \emph{which} context is drawn (size, class
+        balance, time window, row order), and how large is that sampling noise?
+\end{enumerate}
+
+\paragraph{Changes since the proposal.}
+The overall goal has not changed, but working with the data changed how we
+pursue it in four ways.
+\begin{itemize}
+  \item We switched from a random split to a time-based one. A random 80/20 split
+        mixes crisis and non-crisis loans and inflates scores. We now train on
+        FY2001--2004, validate on FY2005 and test on FY2006--2010, so the test
+        set is a real distribution shift. The evaluation is harder, and RQ1
+        became a question about robustness to that shift.
+  \item We dropped the loan term. \texttt{Term} looks like an approval-time
+        attribute, but on its own it reaches ROC-AUC 0.94--0.95, far above any
+        other column (Section~\ref{sec:leak}). We treat it as leaky, which means
+        published results on this dataset that keep \texttt{Term} are not
+        comparable to ours.
+  \item We narrowed the years to FY2001--2010 instead of using all 40+ years.
+        Before FY2001 the industry (NAICS) and urban/rural fields are mostly
+        unrecorded. After FY2010 only loans that resolved early appear, which
+        biases the labels (right-censoring).
+  \item We added TabICL~\cite{tabicl} as a second in-context model, both for
+        comparison and because it runs faster than TabPFN.
+\end{itemize}
+
+% ================================================================ DATASETS
+\section{Datasets}
+
+\subsection{Source and size}
+We use the \emph{SBA National} dataset compiled by Li, Mickel and
+Taylor~\cite{li2018} and distributed on Kaggle~\cite{kaggle}. It contains
+899,164 SBA 7(a) loans approved between 1962 and 2014, with 27 columns per
+loan. The file is 171\,MB, so it is not committed to our repository; the README
+gives download instructions.
+
+\subsection{Labels}
+The label comes from \texttt{MIS\_Status}: \texttt{CHGOFF}\,$\rightarrow$\,1
+(charged off, i.e.\ defaulted) and \texttt{P I F}\,$\rightarrow$\,0 (paid in
+full). We drop the 1,997 loans without a status. After cleaning, the overall
+default rate is 25.5\%, but it changes a great deal over time (Table~\ref{tab:split}):
+it is 12\% for FY2001 loans and peaks at 43\% for FY2007 loans.
+
+\subsection{Leakage analysis}\label{sec:leak}
+Default prediction is prone to \emph{target leakage}~\cite{leakage}, where a feature
+contains information that only exists after the loan's outcome. Some columns
+are obviously recorded after approval, and we dropped them right away:
+\texttt{ChgOffDate}, \texttt{ChgOffPrinGr} (amount charged off),
+\texttt{BalanceGross}, \texttt{DisbursementDate} and \texttt{DisbursementGross}.
+We also dropped the borrower \texttt{Name}.
+
+For the remaining columns we needed an empirical check. We trained a
+single-feature XGBoost model (200 trees, depth 4) on each column, once under a
+random split and once under a time split (train FY$\le$2003, test FY2004+).
+In Table~\ref{tab:leak}, \texttt{Term} alone gives ROC-AUC 0.942 on the time
+split, and adding the other seven numeric columns only raises it to 0.945. No
+other column gets above 0.65. Default rate by term is also non-monotonic:
+59--61\% for terms under 3 years, 31\% for 15--20 years and 2.2\% for terms over
+20 years. Our reading is that the recorded term is affected by the outcome
+(e.g.\ shortened when a loan is charged off), so we leave it out.
+
+The approval amounts (\texttt{GrAppv}, \texttt{SBA\_Appv}) and the approval date
+were first flagged as possible leaks, but we kept them after review because both
+are fixed at approval.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{lcc@{\hspace{2em}}lcc}
+\toprule
+Column & Random & Time & Column & Random & Time\\
+\midrule
+\textbf{Term}        & \textbf{0.953} & \textbf{0.942} & RetainedJob & 0.593 & 0.567\\
+Bank                 & 0.704 & 0.645 & NoEmp & 0.560 & 0.552\\
+SBA\_Appv            & 0.659 & 0.620 & Zip & 0.604 & 0.540\\
+GrAppv               & 0.640 & 0.611 & State & 0.583 & 0.535\\
+sba\_share           & 0.587 & 0.583 & RevLineCr & 0.543 & 0.530\\
+BankState            & 0.632 & 0.577 & FranchiseCode & 0.611 & 0.505\\
+NAICS                & 0.612 & 0.575 & LowDoc & 0.520 & 0.489\\
+\bottomrule
+\end{tabular}
+\caption{Single-column XGBoost ROC-AUC (selected columns). \texttt{Term} is an
+outlier on both the random and time splits and is excluded from all models.}
+\label{tab:leak}
+\end{table}
+
+\subsection{Cleaning}
+\texttt{clean\_sba.py} applies these steps (rows remaining in parentheses):
+drop loans with no outcome (897,167); de-duplicate on loan ID (no duplicates
+found); parse currency strings (\texttt{"\$60,000.00"}), the approval fiscal
+year (values such as \texttt{"1976A"}) and two-digit-year dates; map junk codes
+to missing (NAICS\,=\,0, \texttt{NewExist}\,$\notin\{1,2\}$,
+\texttt{UrbanRural}\,=\,0, \texttt{RevLineCr}\,=\,\texttt{T}, which has a 43\%
+default rate and appears to mean ``unknown'', while \texttt{RevLineCr}\,=\,\texttt{0}
+behaves like \texttt{N} and is mapped to it); keep FY$\le$2010 (875,859) and
+FY$\ge$2001 (507,571). Remaining missing values are rare (at most 2.7\% for
+\texttt{RevLineCr}) and are left blank for the models to handle.
+
+\subsection{Features}
+\texttt{features.py} builds 14 loan-level features, and \texttt{split\_data.py}
+adds 2 bank-level features, for 16 in total:
+\begin{itemize}
+  \item Log loan amount, and log$(1+\cdot)$ of employees, jobs created and jobs
+        retained, since all four are heavily right-skewed.
+  \item The guaranteed share \texttt{sba\_share} $=$ SBA\_Appv / GrAppv
+        (mean 0.68).
+  \item Six binary flags: new business, urban, franchise, revolving line of
+        credit, LowDoc program, and borrower and bank in the same state.
+  \item Three categoricals: loan-size bucket at SBA program thresholds
+        (\$50k, \$150k, \$350k, \$1M); 2-digit NAICS sector, with the multi-code
+        sectors 31--33, 44--45 and 48--49 merged (20 sectors); and borrower state (51).
+  \item Two target-encoded bank features: \texttt{log\_bank\_loans}
+        $=\log(1+n_b)$, where $n_b$ is the bank's number of training loans, and a shrunk bank
+        default rate
+        \begin{equation}
+          \hat r_b = \frac{d_b + m\,\bar r}{n_b + m}, \qquad m = 50,
+        \end{equation}
+        where $d_b$ is the bank's number of training defaults and $\bar r$ the
+        overall training default rate. This is a smoothed target encoding~\cite{targetenc}; shrinkage keeps small banks (there are
+        4,239 banks) from receiving extreme values. These features use outcomes, so
+        they are computed from the training split only. Training rows receive
+        5-fold out-of-fold values so a loan's own label never feeds its own
+        feature, and banks not seen in training are left blank.
+\end{itemize}
+\texttt{City} and \texttt{Zip} are excluded because they have too many distinct
+values and \texttt{State} already captures location. Scaling and one-hot encoding are
+applied only inside the logistic regression pipeline. XGBoost, TabPFN and
+TabICL use the categories directly.
+
+\subsection{Train / validation / test split}
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{lllrrr}
+\toprule
+Split & Fiscal years & Role & Loans & Default rate & Bank unseen\\
+\midrule
+Train & 2001--2004 & fit / context pool & 207,819 & 14.6\% & 0.5\%\\
+Validation & 2005 & tuning, early stopping & 76,958 & 25.3\% & 0.6\%\\
+Test & 2006--2010 & final evaluation & 222,794 & 35.8\% & 4.7\%\\
+\midrule
+\multicolumn{6}{l}{\emph{Test by year:} FY2006 35.0\%, FY2007 42.8\%, FY2008
+41.2\%, FY2009 20.8\%, FY2010 13.7\%}\\
+\bottomrule
+\end{tabular}
+\caption{Time-based split. ``Bank unseen'' is the share of loans whose bank
+does not appear in training, so their bank features are blank.}
+\label{tab:split}
+\end{table}
+
+Table~\ref{tab:split} summarizes the split. The test default rate is about 2.5 times
+the training rate, so this is a strong \emph{prior shift}, and the economic
+conditions after approval are very different for test loans.
+
+% ================================================================ DESIGN
+\section{Design Plan: What Has Been Implemented}
+
+\subsection{Workflow}
+Figure~\ref{fig:workflow} shows the implemented pipeline. Each stage is a
+stand-alone Python script that reads and writes CSV files, so every stage can be
+rerun and inspected on its own. The pipeline uses two virtual environments: one
+(Python 3.9+) for cleaning, features and baselines, and one (Python 3.12, PyTorch)
+for the tabular foundation models (PyTorch~\cite{pytorch}). All data handling uses pandas~\cite{pandas}.
+
+\begin{figure}[t]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[
+  node distance=5mm and 6mm,
+  box/.style={draw, rounded corners=2pt, align=center, font=\footnotesize,
+              minimum height=9mm, inner sep=3pt, fill=white},
+  data/.style={box, fill=gray!12},
+  arr/.style={-{Stealth[length=2mm]}, semithick}]
+  \node[data] (raw) {SBAnational.csv\\899,164 loans};
+  \node[box, right=of raw] (clean) {\texttt{clean\_sba.py}\\label, leak removal,\\FY2001--2010};
+  \node[box, right=of clean] (feat) {\texttt{features.py}\\14 loan features};
+  \node[box, right=of feat] (split) {\texttt{split\_data.py}\\time split +\\OOF bank features};
+  \node[data, below=8mm of split] (tvt) {train / val / test\\16 features};
+  \node[box, below left=8mm and 4mm of tvt] (base) {\texttt{baselines.py}\\Logistic regression\\XGBoost};
+  \node[box, below right=8mm and 4mm of tvt] (icl) {\texttt{tabular\_icl.py} / \texttt{harness.py}\\context sampling $\times$ $K$ draws\\TabPFN, TabICL};
+  \node[box, below=24mm of tvt] (eval) {Evaluation: ROC-AUC, PR-AUC, Brier, mean prediction\\overall, new vs.\ existing business, per fiscal year};
+  \node[box, below=10mm of raw] (leak) {\texttt{leakiness\_testing.py}\\single-column AUCs};
+  \draw[arr] (raw) -- (clean);
+  \draw[arr] (clean) -- (feat);
+  \draw[arr] (feat) -- (split);
+  \draw[arr] (split) -- (tvt);
+  \draw[arr] (tvt) -- (base);
+  \draw[arr] (tvt) -- (icl);
+  \draw[arr] (base) -- (eval);
+  \draw[arr] (icl) -- (eval);
+  \draw[arr, dashed] (clean.south) |- (leak.east);
+\end{tikzpicture}}
+\caption{Implemented workflow. Grey boxes are data files and white boxes are scripts.
+The dashed arrow marks the leakage analysis that informed feature selection.}
+\label{fig:workflow}
+\end{figure}
+
+\subsection{Baselines}
+\paragraph{Logistic regression.} A scikit-learn~\cite{sklearn} pipeline:
+median imputation plus missing-value indicator columns, then standardization for
+numeric/binary features; a constant ``missing'' category, then one-hot encoding
+(unknown categories ignored) for categorical features; L2-regularized logistic
+regression (\texttt{max\_iter}=2000).
+
+\paragraph{XGBoost.} Gradient-boosted trees~\cite{xgboost} with native
+categorical splits, histogram tree method, learning rate 0.05, depth 6,
+row/column subsampling 0.8, \texttt{min\_child\_weight} 20, up to 3,000
+trees with early stopping (100 rounds) on validation PR-AUC. On our data it
+stops at 348 trees. Both baselines can also be run with class weighting
+(\texttt{--weighted}).
+
+\subsection{Tabular in-context learners}
+TabPFN~\cite{tabpfn} and TabICL~\cite{tabicl} are transformers pretrained on
+millions of synthetic tabular tasks. At inference time they receive a labeled context
+$\mathcal{C}=\{(x_i,y_i)\}_{i=1}^{n}$ and query rows $x^\ast$, and they output
+$p(y^\ast\!=\!1 \mid x^\ast,\mathcal{C})$ with no gradient updates. TabPFN on
+CPU is capped at 5,000 context rows, so we run on Apple-silicon GPUs (MPS).
+There, attention cost still grows with $n$: a 20,000-row context (run 31 below)
+fits in memory but takes about twice as long as 10,000 rows for a small gain.
+We therefore use $n=10{,}000$, about 5\% of the training set, as the default.
+
+Our implementation (\texttt{tabular\_icl.py}, extended by
+\texttt{experiments/harness.py}) works as follows:
+\begin{enumerate}
+  \item Draw a context of $n$ training loans with a seeded, stratified sample (so it
+        keeps the training default rate) from a candidate pool. Options control the
+        pool's start year, a forced class balance and the row order.
+  \item ``Fit'' the model on the context, caching the encoded context
+        (\texttt{fit\_with\_cache} / KV cache), then predict validation and test
+        loans in chunks of 2,000 rows to bound memory.
+  \item Repeat for $K$ draws with seeds $42+k$ and average the predictions, $\bar p$.
+        The per-loan standard deviation across draws measures context-sampling
+        noise (RQ2).
+\end{enumerate}
+To keep runs comparable, the harness scores the same seeded, stratified sample
+of 5,000 validation and 5,000 test loans for every experiment, uses the same
+draw seeds, and saves each run's configuration, metrics and per-loan
+predictions to \texttt{experiments/results/<name>/}, plus one summary row per
+run. It also supports an extra target-encoded 4-digit NAICS feature, built
+with the same out-of-fold procedure as the bank features.
+
+\subsection{Evaluation}
+We report ROC-AUC (ranking quality), PR-AUC (a random classifier scores equal to
+the default rate),
+Brier score~\cite{brier} (probability accuracy), and the mean predicted probability compared
+with the actual default rate (calibration in the large). Because the default rate
+varies strongly across test years, we break all metrics down by fiscal year and
+by new vs.\ existing business, not only for the test set as a whole.
+
+% ================================================================ EXPERIMENTS
+\section{Experimentation and Management Plan}
+
+\subsection{Baseline results}
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{lcccccc}
+\toprule
+& \multicolumn{2}{c}{Validation (FY2005)} & \multicolumn{4}{c}{Test (FY2006--2010)}\\
+\cmidrule(lr){2-3}\cmidrule(lr){4-7}
+Model & ROC-AUC & PR-AUC & ROC-AUC & PR-AUC & Brier & Mean pred.\\
+\midrule
+Logistic regression & 0.690 & 0.427 & 0.676 & 0.514 & 0.247 & 0.173\\
+XGBoost             & 0.721 & 0.482 & 0.690 & 0.536 & 0.247 & 0.164\\
+\midrule
+\multicolumn{7}{l}{\emph{Actual default rate: validation 0.253, test 0.358.}}\\
+\bottomrule
+\end{tabular}
+\caption{Baselines trained on all 207,819 training loans and evaluated on the
+full validation and test sets.}
+\label{tab:base}
+\end{table}
+
+Table~\ref{tab:base} shows the baselines. XGBoost ranks better than logistic
+regression overall (test AUC 0.690 vs.\ 0.676). However, both models predict an average
+default probability of about 17\% against an actual 36\%, so they are badly
+miscalibrated under the prior shift. Both also perform worse on new businesses (XGBoost
+AUC 0.660) than on existing ones (0.703).
+
+\subsection{In-context learning experiments}
+All runs use TabPFN with the 16 base features, a 10,000-loan stratified context
+and 3 draws, unless the row says otherwise. Each run changes one setting from
+\texttt{00\_baseline} (Table~\ref{tab:icl}).
+
+\begin{table}[t]
+\centering\small
+\begin{tabularx}{\linewidth}{lXccccc}
+\toprule
+Run & Change & Val AUC & Test AUC & \makecell{Test AUC\\new biz} & \makecell{Test\\Brier} & \makecell{Test\\mean pred.}\\
+\midrule
+00 & none (baseline)                     & 0.734 & 0.695 & 0.651 & 0.245 & 0.169\\
+10 & context from FY2003--04 only        & 0.736 & 0.693 & 0.643 & 0.245 & 0.167\\
+11 & context from FY2004 only            & 0.741 & 0.693 & 0.659 & 0.239 & 0.180\\
+12 & 50\% defaults in context            & 0.737 & 0.678 & 0.647 & \textbf{0.221} & 0.455\\
+20 & shuffled context row order          & 0.734 & 0.695 & 0.651 & 0.245 & 0.169\\
+30 & context size 2,000                  & 0.704 & 0.678 & 0.626 & 0.248 & 0.168\\
+31 & context size 20,000                 & 0.740 & 0.700 & \textbf{0.667} & 0.243 & 0.170\\
+40 & + target-encoded 4-digit NAICS      & 0.738 & \textbf{0.701} & 0.661 & 0.241 & 0.175\\
+41 & drop the 2 bank features            & 0.699 & 0.682 & 0.647 & 0.253 & 0.155\\
+50 & TabICL instead of TabPFN            & 0.729 & 0.691 & 0.647 & 0.255 & 0.148\\
+\bottomrule
+\end{tabularx}
+\caption{Context experiments, scored on a fixed sample of 5,000 validation and
+5,000 test loans. Across the 3 draws of one run, test AUC has a standard
+deviation of about 0.005--0.007, so differences under about 0.01 should be treated as noise.}
+\label{tab:icl}
+\end{table}
+
+\paragraph{What we learned.}
+\begin{itemize}
+  \item \textbf{Bank history is the strongest feature group.} Removing the two
+        bank features lowers validation AUC from 0.734 to 0.699 and test AUC from
+        0.695 to 0.682, the largest effect in the table.
+  \item \textbf{Context size matters, up to a point.} With 2,000 rows, test AUC
+        drops to 0.678. Going from 10k to 20k rows adds 0.005 at about twice the
+        runtime, which is within noise.
+  \item \textbf{A balanced context improves calibration but hurts ranking.} A
+        50/50 context raises the mean prediction to 0.455, closer to the 0.358
+        actual rate, and improves the Brier score from 0.245 to 0.221, but AUC
+        falls to 0.678.
+  \item \textbf{Null results.} Restricting the context to the most recent
+        pre-crisis years does not help. Shuffling the context rows gives
+        identical results to three decimals, which makes sense because TabPFN
+        has no positional encoding over context rows. The 4-digit NAICS feature
+        is in the right direction on both validation and test but within noise.
+  \item \textbf{TabPFN, TabICL and XGBoost are close overall.} With a context of
+        only 5\% of the training data, TabPFN (0.695) and TabICL (0.691) match XGBoost
+        trained on the full training set (0.689 on the same 5,000 loans).
+\end{itemize}
+
+\subsection{Performance by test year}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.78\linewidth, height=6.2cm,
+  xlabel={Approval fiscal year (test)}, ylabel={ROC-AUC},
+  xtick={2006,2007,2008,2009,2010},
+  xticklabel style={/pgf/number format/1000 sep=},
+  ymin=0.48, ymax=0.75,
+  legend style={font=\footnotesize, at={(0.02,0.02)}, anchor=south west},
+  grid=major, grid style={gray!20},
+  every axis plot/.append style={thick, mark size=2pt}]
+\addplot[mark=*, blue] coordinates {(2006,0.684)(2007,0.661)(2008,0.721)(2009,0.674)(2010,0.644)};
+\addlegendentry{TabPFN}
+\addplot[mark=square*, teal] coordinates {(2006,0.680)(2007,0.664)(2008,0.721)(2009,0.676)(2010,0.573)};
+\addlegendentry{TabICL}
+\addplot[mark=triangle*, red] coordinates {(2006,0.685)(2007,0.666)(2008,0.711)(2009,0.586)(2010,0.506)};
+\addlegendentry{XGBoost}
+\addplot[mark=diamond*, orange] coordinates {(2006,0.654)(2007,0.641)(2008,0.713)(2009,0.649)(2010,0.633)};
+\addlegendentry{Logistic}
+\addplot[black, dashed, no marks, domain=2006:2010] {0.5};
+\end{axis}
+\end{tikzpicture}
+\caption{Test ROC-AUC by approval year on the shared 5,000-loan test sample
+(FY2009 and FY2010 contain only 89 and 61 defaults). The dashed line is chance level.}
+\label{fig:years}
+\end{figure}
+
+Figure~\ref{fig:years} breaks test AUC down by approval year. In the peak-default
+years (FY2006--2008) all four models are within about 0.03 of each other.
+XGBoost then drops sharply in FY2009 (0.586) and reaches chance in FY2010
+(0.506), while TabPFN (0.674, 0.644) and logistic regression (0.649, 0.633) stay
+well above it. These two years are small, with only 89 and 61 defaults in the
+sample. A preliminary paired bootstrap~\cite{bootstrap} from one earlier run
+puts TabPFN's lead over XGBoost at $+0.071$ in FY2009 (95\% CI
+$[+0.021,+0.129]$) and $+0.092$ in FY2010 ($[+0.019,+0.169]$). The script behind
+it is not yet in the repository, and the full significance tests are still
+planned. Because logistic regression is also robust in these years, the evidence
+fits ``XGBoost overfits to the training period'' at least as well as
+``in-context learners are more robust''. Telling these two explanations apart
+is a priority for the second half of the project. We picked these year slices
+after seeing the results, so we treat the pattern as a hypothesis for now.
+
+\subsection{Challenges and responses}
+The biggest early problem was target leakage. Models that include \texttt{Term}
+score ROC-AUC above 0.95, which is not realistic for default prediction at
+approval time. That led us to write the single-column leakage test, drop
+\texttt{Term} and the post-approval columns, and compute every outcome-based
+feature out-of-fold from the training split only. Our scores dropped as a
+result, and the time split became the center of the project rather than a
+robustness check.
+
+A related problem showed up later, while we were reviewing the pipeline. 89\%
+of training-set defaults were charged off on or after October 2005, and 39.5\%
+after October 2008. So the training labels and the bank default rate partly
+reflect how pre-crisis loans performed \emph{during} the crisis, which a model
+deployed in 2006 could not have known. We have not fixed this yet. The plan is
+an experiment that counts only charge-offs dated before the test window, to see
+how much the results move.
+
+Compute was the main practical constraint. TabPFN is capped at 5,000 context
+rows on CPU, and even on an Apple GPU each run of three draws takes several
+minutes. We work around this by drawing stratified contexts with fixed seeds,
+caching the encoded context and predicting in chunks, and scoring a fixed
+sample of 5,000 validation and 5,000 test loans instead of all 300k. TabICL,
+at about 30\,s per draw, has become our fast option for trying ideas.
+
+Two smaller issues: the foundation models need Python $\ge$3.10 and PyTorch
+while the baseline code targets older Python, so we keep two pinned virtual
+environments (\texttt{requirements.txt} and \texttt{requirements-icl.txt}).
+Also, many experiment differences (0.002--0.006 AUC) are smaller than the
+draw-to-draw noise. For now we report the draw standard deviations and avoid
+claiming small effects. Formal significance tests are on the plan below.
+
+Finally, every model predicts about 17\% default against an actual 36\%. We
+originally treated calibration as just a reported metric. It is now its own
+work item for the rest of the project.
+
+\subsection{Updated plan to the final submission}
+
+\begin{table}[h]
+\centering\small
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{2.2cm}X>{\raggedright\arraybackslash}p{2.6cm}}
+\toprule
+Dates & Deliverable & Owner\\
+\midrule
+Nov 2--8 & Rerun the full TabPFN suite with \texttt{--eval-n 0} (all val/test loans)
+         and 5 draws; commit the per-year paired-bootstrap script so
+         Figure~\ref{fig:years} is reproducible; add TabICL per-year results. & Ben (runs),
+         Manthan (bootstrap)\\
+Nov 9--15 & Train XGBoost and logistic regression on the
+         same 10k-loan contexts that the ICL models see (data efficiency), and
+         lightly tune XGBoost regularization on validation to test the overfitting
+         explanation for its FY2009--10 drop. & Manny\\
+Nov 16--22 & Calibration: prior-shift correction~\cite{priorshift} (reweighting predicted
+         odds by the ratio of new to old base rates), Platt~\cite{platt} and isotonic scaling
+         fitted on FY2005; reliability diagrams and expected calibration error. & Shiyu\\
+Nov 23--29 \newline (Thanksgiving) & Relabel using only charge-offs
+         dated before the test window and rerun the baselines and
+         TabPFN. & Manthan\\
+Nov 30--Dec 3 & Choose decision thresholds on
+         validation and report approve/deny accuracy and expected-loss metrics;
+         significance tests (paired bootstrap, DeLong~\cite{delong}) for all main
+         comparisons; unit tests for leakage-sensitive code (out-of-fold encoding,
+         category handling, split boundaries). & Shiyu (decisions), Manthan
+         (tests), Ben (code review)\\
+Dec 4--6 & Results freeze (Dec 4), final figures, final report and presentation
+         slides. & All; Manny edits\\
+Dec 7 & Final submission. & All\\
+\bottomrule
+\end{tabularx}
+\caption{Schedule from the mid-term to the final submission, with the
+team member who owns each task.}
+\label{tab:plan}
+\end{table}
+
+\subsection{Team contributions}
+{\small
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{2.4cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X}
+\toprule
+Member & First month (to Nov 2) & Remaining period (Nov 2--Dec 7)\\
+\midrule
+Ben Majkut & Wrote the full code base: cleaning (\texttt{clean\_sba.py}), leakage
+             test, feature engineering, time split with out-of-fold bank features,
+             logistic/XGBoost baselines, TabPFN/TabICL script, experiment harness;
+             ran the ten context experiments; wrote the pipeline and experiment notes.
+           & Full-test TabPFN reruns; maintain the pipeline and harness; review all
+             new code; experiments section of the final report.\\
+\addlinespace
+Manthan Acharya & Independently reproduced the pipeline and baselines from a clean
+             setup; found the label-timing leak (89\% of training defaults charged
+             off in the test period); per-year comparison of all four models;
+             drafted this mid-term report.
+           & Paired-bootstrap script; label-timing experiment; unit tests for
+             leakage-sensitive code; integrate the final report.\\
+\addlinespace
+Manny Castillo & Literature review on SBA default prediction and tabular foundation
+             models (TabPFN, TabICL); helped choose the time-based split and the
+             crisis-shift framing of RQ1.
+           & Equal-data comparison and XGBoost tuning; related-work and
+             introduction sections; final editing and presentation slides.\\
+\addlinespace
+Shiyu Chen & Exploratory analysis of the raw data (missing codes, default rate by
+             year, term and loan size) that fed into the cleaning rules; reviewed
+             the leakage analysis and the bank-feature design.
+           & Calibration methods and reliability diagrams; decision thresholds
+             and expected-loss evaluation; results figures.\\
+\bottomrule
+\end{tabularx}}
+
+% ================================================================ REFERENCES
+\begin{thebibliography}{99}\small
+
+\bibitem{li2018}
+M.~Li, A.~Mickel, and S.~Taylor,
+``Should this loan be approved or denied?: A large dataset with class assignment
+guidelines,''
+\emph{Journal of Statistics Education}, vol.~26, no.~1, pp.~55--66, 2018.
+
+\bibitem{kaggle}
+M.~Toktogaraev,
+``Should this loan be approved or denied?'' Kaggle dataset, 2020.
+[Online]. Available:
+\url{https://www.kaggle.com/datasets/mirbektoktogaraev/should-this-loan-be-approved-or-denied}
+
+\bibitem{tabpfn}
+N.~Hollmann, S.~M\"uller, L.~Purucker, A.~Krishnakumar, M.~K\"orfer, S.~B.~Hoo,
+R.~T.~Schirrmeister, and F.~Hutter,
+``Accurate predictions on small data with a tabular foundation model,''
+\emph{Nature}, vol.~637, pp.~319--326, 2025.
+
+\bibitem{tabpfn1}
+N.~Hollmann, S.~M\"uller, K.~Eggensperger, and F.~Hutter,
+``TabPFN: A transformer that solves small tabular classification problems in a
+second,'' in \emph{Proc.\ Int.\ Conf.\ Learning Representations (ICLR)}, 2023.
+
+\bibitem{tabicl}
+J.~Qu, D.~Holzm\"uller, G.~Varoquaux, and M.~Le~Morvan,
+``TabICL: A tabular foundation model for in-context learning on large data,''
+in \emph{Proc.\ Int.\ Conf.\ Machine Learning (ICML)}, 2025.
+
+\bibitem{xgboost}
+T.~Chen and C.~Guestrin,
+``XGBoost: A scalable tree boosting system,''
+in \emph{Proc.\ 22nd ACM SIGKDD Int.\ Conf.\ Knowledge Discovery and Data Mining},
+2016, pp.~785--794.
+
+\bibitem{sklearn}
+F.~Pedregosa \emph{et al.},
+``Scikit-learn: Machine learning in Python,''
+\emph{Journal of Machine Learning Research}, vol.~12, pp.~2825--2830, 2011.
+
+\bibitem{pandas}
+W.~McKinney,
+``Data structures for statistical computing in Python,''
+in \emph{Proc.\ 9th Python in Science Conf.}, 2010, pp.~56--61.
+
+\bibitem{pytorch}
+A.~Paszke \emph{et al.},
+``PyTorch: An imperative style, high-performance deep learning library,''
+in \emph{Advances in Neural Information Processing Systems 32}, 2019.
+
+\bibitem{targetenc}
+D.~Micci-Barreca,
+``A preprocessing scheme for high-cardinality categorical attributes in
+classification and prediction problems,''
+\emph{ACM SIGKDD Explorations Newsletter}, vol.~3, no.~1, pp.~27--32, 2001.
+
+\bibitem{leakage}
+S.~Kaufman, S.~Rosset, C.~Perlich, and O.~Stitelman,
+``Leakage in data mining: Formulation, detection, and avoidance,''
+\emph{ACM Trans.\ Knowledge Discovery from Data}, vol.~6, no.~4, 2012.
+
+\bibitem{brier}
+G.~W.~Brier,
+``Verification of forecasts expressed in terms of probability,''
+\emph{Monthly Weather Review}, vol.~78, no.~1, pp.~1--3, 1950.
+
+\bibitem{platt}
+J.~Platt,
+``Probabilistic outputs for support vector machines and comparisons to
+regularized likelihood methods,''
+in \emph{Advances in Large Margin Classifiers}, MIT Press, 1999, pp.~61--74.
+
+\bibitem{priorshift}
+M.~Saerens, P.~Latinne, and C.~Decaestecker,
+``Adjusting the outputs of a classifier to new a priori probabilities: A simple
+procedure,'' \emph{Neural Computation}, vol.~14, no.~1, pp.~21--41, 2002.
+
+\bibitem{bootstrap}
+B.~Efron and R.~J.~Tibshirani,
+\emph{An Introduction to the Bootstrap}. Chapman \& Hall, 1993.
+
+\bibitem{delong}
+E.~R.~DeLong, D.~M.~DeLong, and D.~L.~Clarke-Pearson,
+``Comparing the areas under two or more correlated receiver operating
+characteristic curves: A nonparametric approach,''
+\emph{Biometrics}, vol.~44, no.~3, pp.~837--845, 1988.
+
+\end{thebibliography}
+
+\end{document}

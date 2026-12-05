@@ -1,0 +1,16 @@
+\begin{tabular}{lcccccc}
+\toprule
+& \multicolumn{5}{c}{Test ECE after calibration} & EM prior\\
+\cmidrule(lr){2-6}
+Run & None & Platt & Isotonic & EM prior & True prior & estimate\\
+\midrule
+Logistic regression & 0.185 & 0.110 & 0.109 & 0.181 & 0.025 & 17.7\%\\
+XGBoost & 0.193 & 0.121 & 0.121 & 0.259 & 0.033 & 9.9\%\\
+XGBoost, shallow & 0.194 & 0.120 & 0.119 & 0.250 & 0.030 & 10.8\%\\
+LightGBM & 0.190 & 0.119 & 0.119 & 0.239 & 0.031 & 11.9\%\\
+Random forest & 0.189 & 0.114 & 0.112 & 0.206 & 0.024 & 15.2\%\\
+XGBoost, 10k & 0.192 & 0.114 & 0.114 & 0.206 & 0.022 & 15.2\%\\
+TabPFN & 0.188 & 0.113 & 0.111 & 0.189 & 0.029 & 16.9\%\\
+TabICL & 0.209 & 0.115 & 0.112 & 0.210 & 0.028 & 14.8\%\\
+\bottomrule
+\end{tabular}

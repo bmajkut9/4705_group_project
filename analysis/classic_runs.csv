@@ -1,0 +1,12 @@
+name,description,val_auc,test_auc,params,n_train,fit_seconds
+c_logistic,"Logistic regression, baselines.py settings",0.6896969670808537,0.6758464953872656,{},207819,0.7
+c_xgboost,"XGBoost, baselines.py settings",0.7207730096729041,0.6899299190451702,"{""n_trees"": 348}",207819,5.5
+c_lightgbm,"LightGBM, native categoricals, early stopping on val",0.7221102687660792,0.6886016907984217,"{""n_trees"": 101}",207819,2.2
+c_random_forest,"Random forest, ordinal categoricals, median imputation",0.7182439131880128,0.6840584347943446,"{""n_estimators"": 200, ""min_samples_leaf"": 50, ""max_features"": 0.5, ""max_samples"": 0.5}",207819,4.8
+c_bank_rate_only,bank_default_rate alone as the score,0.65460378965226,0.6514882779155786,{},207819,0.0
+c_xgboost_no_bank,XGBoost without the two bank features,0.692405173525002,0.6850246713091015,"{""n_trees"": 317}",207819,5.2
+c_xgboost_no_sba_share,XGBoost without sba_share,0.7194232616708703,0.6833995927646709,"{""n_trees"": 366}",207819,5.9
+c_xgboost_shallow,"XGBoost, depth x min_child_weight grid picked by val AUC",0.7198894736299681,0.6944599304468565,"{""n_trees"": 768, ""max_depth"": 4, ""min_child_weight"": 200}",207819,66.0
+c_xgboost_ctx10k,"XGBoost on 3 stratified 10k contexts, averaged",0.707542871167243,0.6927220934324967,"{""ctx"": 10000, ""draws"": 3}",10000,10.1
+c_logistic_ctx10k,"Logistic regression on 3 stratified 10k contexts, averaged",0.6856258016144768,0.6735135840060241,"{""ctx"": 10000, ""draws"": 3}",10000,0.3
+c_xgboost_relabel,"XGBoost with train charge-offs from 2005-10-01 on relabeled 0, bank features recomputed",0.5912803880783694,0.5631767409099908,"{""n_trees"": 36, ""train_defaults"": 30368, ""labels_flipped"": 27041}",207819,2.4

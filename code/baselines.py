@@ -73,25 +73,26 @@ def predict_logistic(model, df):
 
 
 # --------------------------------------------------------------------------
-def to_xgb(df, categories):
-    X = df[FEATURES].copy()
+def to_xgb(df, categories, features=FEATURES):
+    X = df[features].copy()
     for c in CATEGORICAL:  # categories fixed from train; unseen -> blank
         X[c] = pd.Categorical(X[c], categories=categories[c])
     return X
 
 
-def fit_xgb(train, val, weighted):
+def fit_xgb(train, val, weighted, features=FEATURES, **params):
     cats = {c: sorted(train[c].dropna().astype(str).unique()) for c in CATEGORICAL}
     pos = train[TARGET].mean()
-    model = XGBClassifier(
+    settings = dict(
         n_estimators=3000, learning_rate=0.05, max_depth=6,
         subsample=0.8, colsample_bytree=0.8, min_child_weight=20,
         enable_categorical=True, tree_method="hist", max_cat_to_onehot=1,
         scale_pos_weight=(1 - pos) / pos if weighted else 1.0,
         eval_metric="aucpr", early_stopping_rounds=100,
         random_state=SEED, n_jobs=-1)
-    model.fit(to_xgb(train, cats), train[TARGET],
-              eval_set=[(to_xgb(val, cats), val[TARGET])], verbose=False)
+    model = XGBClassifier(**{**settings, **params})
+    model.fit(to_xgb(train, cats, features), train[TARGET],
+              eval_set=[(to_xgb(val, cats, features), val[TARGET])], verbose=False)
     return model, cats
 
 

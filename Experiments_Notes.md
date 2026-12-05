@@ -48,6 +48,8 @@ Across the 3 draws of one run, test AUC varies by about 0.005-0.007 (standard de
 
 ## TabPFN vs XGBoost by test year
 
+Update: full-test results (runs 60-62, all 222,794 test loans) are in `analysis/metrics.csv` and `analysis/bootstrap.csv` and in the final report. The XGBoost numbers below predate the final pipeline.
+
 Compared on the same 5,000 test loans as the baseline run (XGBoost scores 0.691 there, vs 0.689 on the full test set). Gap = TabPFN minus XGBoost AUC, with a 95% paired-bootstrap interval.
 
 | Test year | Default rate | TabPFN AUC | XGBoost AUC | Gap (95% CI) |
